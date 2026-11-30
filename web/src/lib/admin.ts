@@ -1,4 +1,4 @@
-import { httpBase, panelKey } from "./api";
+import { httpBase, newIdempotencyKey, panelKey } from "./api";
 
 /** Erro de autenticação: a chave do painel falta ou está errada. */
 export class AuthError extends Error {}
@@ -101,11 +101,14 @@ export interface UpdateResult {
 
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const key = panelKey();
+  const write = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
   const r = await fetch(`${httpBase()}${path}`, {
     method,
     headers: {
       ...(key ? { Authorization: `Bearer ${key}` } : {}),
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      // Escritas levam chave de idempotência nova: comprar/vender de novo por retry não repete o efeito.
+      ...(write ? { "X-Idempotency-Key": newIdempotencyKey() } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });

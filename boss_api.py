@@ -16,6 +16,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+import idempotency
 from boss import PREMIOS, REVIVE_ID, TRIOS, next_rotation_ms, prize_for, rotation_day
 from item_labels import display_name, item_icon_path, item_name
 from sprite_outfit import look_of
@@ -195,86 +196,107 @@ def register_boss_routes(app: FastAPI, manager: "AccountManager", store: "Store"
     async def boss_enter(acc_id: int, body: EnterIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        c, err = _conn(acc_id)
-        if err:
-            return err
-        ficha = next((b for b in c.boss_playable if b.get("key") == body.key), None)
-        why = None
-        if ficha is None:
-            why = "unknown"
-        elif c.boss.arena or c.boss.busy:
-            why = "busy"
-        elif not any(isinstance(p, dict) and p.get("slot") is not None for p in (c.estado.get("pokemons") or [])):
-            why = "team"
-        else:
-            cat = next((b for b in c.boss_catalog if b.get("key") == body.key), {})
-            if int(c.estado.get("level") or 0) < int(ficha.get("minNivelTreinador") or cat.get("level") or 0):
-                why = "level"
+
+        async def _run():
+            c, err = _conn(acc_id)
+            if err:
+                return err
+            ficha = next((b for b in c.boss_playable if b.get("key") == body.key), None)
+            why = None
+            if ficha is None:
+                why = "unknown"
+            elif c.boss.arena or c.boss.busy:
+                why = "busy"
+            elif not any(isinstance(p, dict) and p.get("slot") is not None for p in (c.estado.get("pokemons") or [])):
+                why = "team"
             else:
-                e = ficha.get("entrada") or {}
-                have = int((c.estado.get("items") or {}).get(str(e.get("itemId")), 0) or 0)
-                if have < int(e.get("qtd") or 1):
-                    why = "token"
-        if why:
-            return JSONResponse({"error": REASONS[why], "code": why}, status_code=409)
-        c.boss.start(body.key)           # cura no Centro, entra, repete e volta à hunt (ver boss.py)
-        return {"ok": True}
+                cat = next((b for b in c.boss_catalog if b.get("key") == body.key), {})
+                if int(c.estado.get("level") or 0) < int(ficha.get("minNivelTreinador") or cat.get("level") or 0):
+                    why = "level"
+                else:
+                    e = ficha.get("entrada") or {}
+                    have = int((c.estado.get("items") or {}).get(str(e.get("itemId")), 0) or 0)
+                    if have < int(e.get("qtd") or 1):
+                        why = "token"
+            if why:
+                return JSONResponse({"error": REASONS[why], "code": why}, status_code=409)
+            c.boss.start(body.key)           # cura no Centro, entra, repete e volta à hunt (ver boss.py)
+            return {"ok": True}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/bosses/{acc_id}/leave")
     async def boss_leave(acc_id: int, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        c, err = _conn(acc_id)
-        if err:
-            return err
-        await c.boss.stop()
-        return {"ok": True}
+
+        async def _run():
+            c, err = _conn(acc_id)
+            if err:
+                return err
+            await c.boss.stop()
+            return {"ok": True}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/bosses/{acc_id}/auto")
     async def boss_auto(acc_id: int, body: AutoIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        c, err = _conn(acc_id)
-        if err:
-            return err
-        if not any(b.get("key") == body.key for b in c.boss_playable):
-            return JSONResponse({"error": REASONS["unknown"], "code": "unknown"}, status_code=409)
-        await c.boss.set_auto(body.on, body.key)
-        return {"ok": True}
+
+        async def _run():
+            c, err = _conn(acc_id)
+            if err:
+                return err
+            if not any(b.get("key") == body.key for b in c.boss_playable):
+                return JSONResponse({"error": REASONS["unknown"], "code": "unknown"}, status_code=409)
+            await c.boss.set_auto(body.on, body.key)
+            return {"ok": True}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/bosses/{acc_id}/raid/enroll")
     async def raid_enroll(acc_id: int, request: Request, tok: str | None = Query(None, alias="token")):
         """Inscreve a conta no Raid semanal (só enquanto as inscrições estão abertas, com a ficha e sem inscrição)."""
         if (denied := auth.guard(request, tok)):
             return denied
-        c, err = _conn(acc_id)
-        if err:
-            return err
-        r = c.boss.raid or {}
-        ed = r.get("edicao") or {}
-        now = c.boss.raid_now_ms()
-        if not (ed.get("inscricoesDe", 0) <= now < ed.get("inscricoesAte", 0)):
-            return JSONResponse({"error": "As inscrições do Raid não estão abertas.", "code": "closed"}, status_code=409)
-        if (r.get("eu") or {}).get("inscrito"):
-            return JSONResponse({"error": "Esta conta já está inscrita.", "code": "enrolled"}, status_code=409)
-        tok_item = r.get("token") or {}
-        have = int((c.estado.get("items") or {}).get(str(tok_item.get("itemId", 70000)), 0) or 0)
-        if have < int(tok_item.get("qtd") or 1):
-            return JSONResponse({"error": REASONS["token"], "code": "token"}, status_code=409)
-        await c.boss.enroll_raid()
-        return {"ok": True}
+
+        async def _run():
+            c, err = _conn(acc_id)
+            if err:
+                return err
+            r = c.boss.raid or {}
+            ed = r.get("edicao") or {}
+            now = c.boss.raid_now_ms()
+            if not (ed.get("inscricoesDe", 0) <= now < ed.get("inscricoesAte", 0)):
+                return JSONResponse({"error": "As inscrições do Raid não estão abertas.", "code": "closed"}, status_code=409)
+            if (r.get("eu") or {}).get("inscrito"):
+                return JSONResponse({"error": "Esta conta já está inscrita.", "code": "enrolled"}, status_code=409)
+            tok_item = r.get("token") or {}
+            have = int((c.estado.get("items") or {}).get(str(tok_item.get("itemId", 70000)), 0) or 0)
+            if have < int(tok_item.get("qtd") or 1):
+                return JSONResponse({"error": REASONS["token"], "code": "token"}, status_code=409)
+            await c.boss.enroll_raid()
+            return {"ok": True}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/bosses/{acc_id}/revive")
     async def boss_revive(acc_id: int, body: ReviveIn, request: Request, tok: str | None = Query(None, alias="token")):
         """Comprar Revive sozinho (100 do mais barato quando zerar) e ligar o auto-revive do jogo."""
         if (denied := auth.guard(request, tok)):
             return denied
-        c = manager.get(acc_id)
-        if c is None:
-            return JSONResponse({"error": "Conta não encontrada ou desligada.", "code": "offline"}, status_code=404)
-        c.boss.buy_revive = body.on
-        c.acc = replace(c.acc, boss_revive=body.on)
-        store.update_account(c.acc.index, {"options": {"boss_revive": body.on}})
-        if body.on and c.can_send:
-            await c.boss.ensure_revive()
-        return {"ok": True}
+
+        async def _run():
+            c = manager.get(acc_id)
+            if c is None:
+                return JSONResponse({"error": "Conta não encontrada ou desligada.", "code": "offline"}, status_code=404)
+            c.boss.buy_revive = body.on
+            c.acc = replace(c.acc, boss_revive=body.on)
+            store.update_account(c.acc.index, {"options": {"boss_revive": body.on}})
+            if body.on and c.can_send:
+                await c.boss.ensure_revive()
+            return {"ok": True}
+
+        # Compra Revive (dinheiro): exige X-Idempotency-Key; o replay não compra de novo.
+        return await idempotency.execute(request, store, acc_id, _run, required=True)

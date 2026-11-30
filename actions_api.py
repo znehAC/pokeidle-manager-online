@@ -15,6 +15,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+import idempotency
 from auth import Auth
 from connection import AccountConnection
 from game_data import BALL_NAMES
@@ -185,27 +186,31 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
     async def select_hunt(acc_id: int, body: HuntIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (r := guard(request, tok)):
             return r
-        conn = conn_of(acc_id)
-        if conn is None:
-            return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
-        if not conn.can_send:
-            return JSONResponse({"error": "A conta está offline."}, status_code=409)
-        if body.slug not in {h.get("slug") for h in conn.hunts if isinstance(h, dict)}:
-            return JSONResponse({"error": "Hunt desconhecida para esta conta."}, status_code=400)
-        # Em combate o jogo recusa a troca: entra na fila e o bot troca sozinho quando a trava acabar.
-        wait = conn.combat_lock_ms()
-        if wait > 0:
-            conn.queue_hunt(body.slug)
-            return {"ok": True, "confirmed": False, "queued": True, "waitMs": wait, "slug": body.slug}
-        conn.queue_hunt(None)  # um pedido novo sem trava substitui qualquer fila antiga
-        await conn.hunt.select_hunt(body.slug)
-        # O envio não prova nada: quem confirma é o evento `hunt` do jogo (recusa em combate/nível não responde).
-        for _ in range(int(HUNT_CONFIRM_TIMEOUT_S / 0.25)):
-            await asyncio.sleep(0.25)
-            s = conn.hunt.session
-            if s is not None and s.slug == body.slug:
-                return {"ok": True, "confirmed": True, "slug": body.slug}
-        return {"ok": True, "confirmed": False, "slug": body.slug}
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
+            if not conn.can_send:
+                return JSONResponse({"error": "A conta está offline."}, status_code=409)
+            if body.slug not in {h.get("slug") for h in conn.hunts if isinstance(h, dict)}:
+                return JSONResponse({"error": "Hunt desconhecida para esta conta."}, status_code=400)
+            # Em combate o jogo recusa a troca: entra na fila e o bot troca sozinho quando a trava acabar.
+            wait = conn.combat_lock_ms()
+            if wait > 0:
+                conn.queue_hunt(body.slug)
+                return {"ok": True, "confirmed": False, "queued": True, "waitMs": wait, "slug": body.slug}
+            conn.queue_hunt(None)  # um pedido novo sem trava substitui qualquer fila antiga
+            await conn.hunt.select_hunt(body.slug)
+            # O envio não prova nada: quem confirma é o evento `hunt` do jogo (recusa em combate/nível não responde).
+            for _ in range(int(HUNT_CONFIRM_TIMEOUT_S / 0.25)):
+                await asyncio.sleep(0.25)
+                s = conn.hunt.session
+                if s is not None and s.slug == body.slug:
+                    return {"ok": True, "confirmed": True, "slug": body.slug}
+            return {"ok": True, "confirmed": False, "slug": body.slug}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/accounts/{acc_id}/outland-tier")
     async def select_outland_tier(acc_id: int, body: OutlandTierIn, request: Request,
@@ -213,47 +218,55 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
         """Troca o nível de Outland da conta (como o seletor do mapa do jogo)."""
         if (r := guard(request, tok)):
             return r
-        conn = conn_of(acc_id)
-        if conn is None:
-            return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
-        if not conn.can_send:
-            return JSONResponse({"error": "A conta está offline."}, status_code=409)
-        tier = next((t for t in conn.outland_tiers if t["tier"] == body.tier), None)
-        if tier is None:
-            return JSONResponse({"error": "Nível de Outland desconhecido."}, status_code=400)
-        level = conn.estado.get("level") or 0
-        if level < tier["nivel"]:
-            return JSONResponse({"error": f"{tier['rotulo']} pede nível {tier['nivel']} de treinador."}, status_code=400)
-        await conn.hunt.select_outland_tier(tier["tier"])
-        for _ in range(int(HUNT_CONFIRM_TIMEOUT_S / 0.25)):      # quem confirma é o `estado.outlandTier` do jogo
-            await asyncio.sleep(0.25)
-            if conn.outland_tier()["tier"] == tier["tier"] and conn.estado.get("outlandTier") == tier["tier"]:
-                return {"ok": True, "confirmed": True, "tier": tier["tier"]}
-        return {"ok": True, "confirmed": False, "tier": tier["tier"]}
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
+            if not conn.can_send:
+                return JSONResponse({"error": "A conta está offline."}, status_code=409)
+            tier = next((t for t in conn.outland_tiers if t["tier"] == body.tier), None)
+            if tier is None:
+                return JSONResponse({"error": "Nível de Outland desconhecido."}, status_code=400)
+            level = conn.estado.get("level") or 0
+            if level < tier["nivel"]:
+                return JSONResponse({"error": f"{tier['rotulo']} pede nível {tier['nivel']} de treinador."}, status_code=400)
+            await conn.hunt.select_outland_tier(tier["tier"])
+            for _ in range(int(HUNT_CONFIRM_TIMEOUT_S / 0.25)):      # quem confirma é o `estado.outlandTier` do jogo
+                await asyncio.sleep(0.25)
+                if conn.outland_tier()["tier"] == tier["tier"] and conn.estado.get("outlandTier") == tier["tier"]:
+                    return {"ok": True, "confirmed": True, "tier": tier["tier"]}
+            return {"ok": True, "confirmed": False, "tier": tier["tier"]}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/accounts/{acc_id}/pass/claim")
     async def claim_pass(acc_id: int, request: Request, tok: str | None = Query(None, alias="token")):
         """Resgata o dia do Passe de Batalha da conta (o mesmo botão do jogo)."""
         if (r := guard(request, tok)):
             return r
-        conn = conn_of(acc_id)
-        if conn is None:
-            return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
-        if not conn.can_send:
-            return JSONResponse({"error": "A conta está offline."}, status_code=409)
-        why = conn.pass_status()
-        if why == "nivel":
-            return JSONResponse({"error": "O Passe de Batalha libera no nível 10 de treinador."}, status_code=400)
-        if why == "ja_resgatado":
-            return JSONResponse({"error": "O dia de hoje já foi resgatado. O próximo libera à meia-noite de Brasília."},
-                                status_code=409)
-        seq = conn.pass_claim_seq
-        await conn.claim_pass()
-        for _ in range(int(PASS_CLAIM_TIMEOUT_S / 0.25)):       # quem confirma é a resposta `passe.resgate` do jogo
-            await asyncio.sleep(0.25)
-            if conn.pass_claim_seq != seq:
-                return {"ok": True, "confirmed": True, "claim": conn.pass_claim}
-        return {"ok": True, "confirmed": False, "claim": None}
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
+            if not conn.can_send:
+                return JSONResponse({"error": "A conta está offline."}, status_code=409)
+            why = conn.pass_status()
+            if why == "nivel":
+                return JSONResponse({"error": "O Passe de Batalha libera no nível 10 de treinador."}, status_code=400)
+            if why == "ja_resgatado":
+                return JSONResponse({"error": "O dia de hoje já foi resgatado. O próximo libera à meia-noite de Brasília."},
+                                    status_code=409)
+            seq = conn.pass_claim_seq
+            await conn.claim_pass()
+            for _ in range(int(PASS_CLAIM_TIMEOUT_S / 0.25)):       # quem confirma é a resposta `passe.resgate` do jogo
+                await asyncio.sleep(0.25)
+                if conn.pass_claim_seq != seq:
+                    return {"ok": True, "confirmed": True, "claim": conn.pass_claim}
+            return {"ok": True, "confirmed": False, "claim": None}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.delete("/api/accounts/{acc_id}/hunt/queue")
     async def cancel_hunt_queue(acc_id: int, request: Request, tok: str | None = Query(None, alias="token")):
@@ -299,25 +312,30 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
     async def equip(acc_id: int, body: EquipIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (r := guard(request, tok)):
             return r
-        conn = conn_of(acc_id)
-        if conn is None:
-            return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
-        if not conn.can_send:
-            return JSONResponse({"error": "A conta está offline."}, status_code=409)
-        is_ball = body.kind == "ball"
-        if (is_ball and body.id not in BALL_NAMES) or (not is_ball and body.id not in KNOWN_POTION_IDS):
-            return JSONResponse({"error": "Item inválido."}, status_code=400)
-        await conn.set_automation({"ballIds": [body.id]} if is_ball else {"potionIds": [body.id]})
-        # A escolha vira o alvo da reposição automática (e sobrevive a reinícios).
-        field = "ball_id" if is_ball else "potion_id"
-        store.update_account(acc_id, {"options": {field: body.id}})
-        conn.acc = replace(conn.acc, **{field: body.id})
-        bucket = "balls" if is_ball else "items"
-        stock = int((conn.estado.get(bucket) or {}).get(str(body.id), 0) or 0)
-        threshold = conn.acc.ball_restock_threshold if is_ball else conn.acc.potion_restock_threshold
-        enabled = conn.acc.auto_ball_restock if is_ball else conn.acc.auto_potion
-        buyable = (body.id in BUYABLE_BALL_IDS) if is_ball else True
-        will_buy = enabled and buyable and stock < threshold
-        if will_buy:
-            await conn.restock_now("ball" if is_ball else "item")
-        return {"ok": True, "stock": stock, "willBuy": will_buy, "restockEnabled": enabled, "buyable": buyable}
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
+            if not conn.can_send:
+                return JSONResponse({"error": "A conta está offline."}, status_code=409)
+            is_ball = body.kind == "ball"
+            if (is_ball and body.id not in BALL_NAMES) or (not is_ball and body.id not in KNOWN_POTION_IDS):
+                return JSONResponse({"error": "Item inválido."}, status_code=400)
+            await conn.set_automation({"ballIds": [body.id]} if is_ball else {"potionIds": [body.id]})
+            # A escolha vira o alvo da reposição automática (e sobrevive a reinícios).
+            field = "ball_id" if is_ball else "potion_id"
+            store.update_account(acc_id, {"options": {field: body.id}})
+            conn.acc = replace(conn.acc, **{field: body.id})
+            bucket = "balls" if is_ball else "items"
+            stock = int((conn.estado.get(bucket) or {}).get(str(body.id), 0) or 0)
+            threshold = conn.acc.ball_restock_threshold if is_ball else conn.acc.potion_restock_threshold
+            enabled = conn.acc.auto_ball_restock if is_ball else conn.acc.auto_potion
+            buyable = (body.id in BUYABLE_BALL_IDS) if is_ball else True
+            will_buy = enabled and buyable and stock < threshold
+            if will_buy:
+                await conn.restock_now("ball" if is_ball else "item")
+            return {"ok": True, "stock": stock, "willBuy": will_buy, "restockEnabled": enabled, "buyable": buyable}
+
+        # Equipar pode disparar reposição (compra): exige X-Idempotency-Key; o replay não repõe de novo.
+        return await idempotency.execute(request, store, acc_id, _run, required=True)

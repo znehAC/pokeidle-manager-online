@@ -218,7 +218,8 @@ def test_revive_option_is_saved_and_turns_on_the_game_auto_revive(env):
         shop.append((kind, item_id, qty))
         return True
     conn.shop.buy = buy
-    assert c.post(f"/api/bosses/{acc_id}/revive", json={"on": True}, headers=H).status_code == 200
+    assert c.post(f"/api/bosses/{acc_id}/revive", json={"on": True},
+                  headers={**H, "X-Idempotency-Key": "teste-idem-revive-0001"}).status_code == 200
     assert conn.boss.buy_revive and conn.acc.boss_revive
     assert {"t": "auto.set", "autoRevive": True, "autoPotion": True} in conn.hunt._ws.sent
     assert shop == [("item", 205, 100)]

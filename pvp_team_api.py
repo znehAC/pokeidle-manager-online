@@ -14,6 +14,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+import idempotency
 import pvp_power as pw
 from actions_api import load_catalog
 from pokemon_calc import calculadora
@@ -127,6 +128,8 @@ def sheet_payload(pk: dict, species: dict[int, dict], c: "AccountConnection | No
 
 
 def register_pvp_team_routes(app: FastAPI, manager: "AccountManager", auth: "Auth") -> None:
+    store = manager.store
+
     async def species_map() -> dict[int, dict]:
         cat = await load_catalog()
         return cat["full"] if cat else {}
@@ -183,21 +186,25 @@ def register_pvp_team_routes(app: FastAPI, manager: "AccountManager", auth: "Aut
     async def save_team(acc_id: int, body: TeamIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        c = manager.get(acc_id)
-        if c is None or not c.can_send:
-            return JSONResponse({"error": "Conta offline.", "code": "offline"}, status_code=409)
-        mine = _owned(c)
-        ids = body.ids
-        if len(set(ids)) != len(ids) or any(i not in mine for i in ids):
-            return JSONResponse({"error": "Equipe inválida: Pokémon repetido ou que não é da conta."}, status_code=400)
-        species = await species_map()
-        ranges = [pw.species_range(species.get(mine[i].get("speciesId"))) for i in ids]
-        houses = pw.fill_houses([body.casas.get(str(i)) for i in ids], ranges)
-        mapa = {str(i): h for i, h in zip(ids, houses)}
-        err = await c.pvp.save_team(ids, mapa)
-        if err:
-            return JSONResponse({"error": err, "code": "refused"}, status_code=409)
-        return {"ok": True, "ids": ids, "casas": mapa}
+
+        async def _run():
+            c = manager.get(acc_id)
+            if c is None or not c.can_send:
+                return JSONResponse({"error": "Conta offline.", "code": "offline"}, status_code=409)
+            mine = _owned(c)
+            ids = body.ids
+            if len(set(ids)) != len(ids) or any(i not in mine for i in ids):
+                return JSONResponse({"error": "Equipe inválida: Pokémon repetido ou que não é da conta."}, status_code=400)
+            species = await species_map()
+            ranges = [pw.species_range(species.get(mine[i].get("speciesId"))) for i in ids]
+            houses = pw.fill_houses([body.casas.get(str(i)) for i in ids], ranges)
+            mapa = {str(i): h for i, h in zip(ids, houses)}
+            err = await c.pvp.save_team(ids, mapa)
+            if err:
+                return JSONResponse({"error": err, "code": "refused"}, status_code=409)
+            return {"ok": True, "ids": ids, "casas": mapa}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.get("/api/pvp/species/{pid}")
     async def species_sheet(pid: int, request: Request, tok: str | None = Query(None, alias="token"),

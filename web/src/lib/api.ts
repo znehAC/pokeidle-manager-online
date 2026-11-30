@@ -51,6 +51,16 @@ function parts() {
 
 export const wsUrl = () => parts().ws;
 
+/** Chave de idempotência para as escritas (P2): nova a cada tentativa, para que um retry do
+ *  navegador não compre/venda duas vezes; o engine repete a resposta gravada da mesma chave. */
+export function newIdempotencyKey(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+}
+
 export function apiUrl(path: string, params: Record<string, string> = {}) {
   const { http, token } = parts();
   const q = new URLSearchParams(params);
@@ -100,7 +110,10 @@ export function usePokemons(account: string, refreshNonce = 0) {
  * AÇÃO IRREVERSÍVEL no jogo — o chamador deve confirmar com o usuário antes.
  */
 export async function sellDepot(account: string): Promise<SellDepotResult[]> {
-  const r = await fetch(apiUrl("/api/sell-depot", account === "all" ? {} : { account }), { method: "POST" });
+  const r = await fetch(apiUrl("/api/sell-depot", account === "all" ? {} : { account }), {
+    method: "POST",
+    headers: { "X-Idempotency-Key": newIdempotencyKey() },   // ação irreversível: o retry não vende de novo
+  });
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(j?.error || `HTTP ${r.status}`);
   return (j?.results as SellDepotResult[]) ?? [];

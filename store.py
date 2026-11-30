@@ -109,6 +109,21 @@ CREATE TABLE IF NOT EXISTS market_log (
     status TEXT NOT NULL,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS commands (
+    key TEXT NOT NULL,
+    account_id INTEGER NOT NULL,        -- escopo da chave: a mesma chave em outra conta é outro comando
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('inflight','done')),
+    response_status INTEGER,
+    response_json TEXT,
+    response_media_type TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(account_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_commands_status ON commands(status);
 """
 
 
@@ -435,6 +450,40 @@ class Store:
             rows = self._db.execute("SELECT * FROM market_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [{"id": r["id"], "ts": r["ts"], "accountId": r["account_id"], "ruleId": r["rule_id"],
                  "status": r["status"], "text": r["text"]} for r in rows]
+
+    # ----------------------------------------------------------- idempotência de comandos
+    def claim_command(self, account_id: int, key: str, payload_hash: str, method: str, path: str) -> tuple[str, dict | None]:
+        """Reserva (account_id, chave) antes de executar. Devolve (desfecho, linha):
+        "new" (reservou agora: pode executar), "done" (já terminou: replay),
+        "inflight" (outra execução em andamento), "mismatch" (mesma chave, outro payload)."""
+        now = str(time.time())
+        with self._lock:
+            r = self._db.execute("SELECT * FROM commands WHERE account_id=? AND key=?", (account_id, key)).fetchone()
+            if r is None:
+                self._db.execute(
+                    "INSERT INTO commands(key, account_id, method, path, payload_hash, status, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,'inflight',?,?)", (key, account_id, method, path, payload_hash, now, now))
+                self._db.commit()
+                return "new", None
+            row = dict(r)
+        if row["payload_hash"] != payload_hash:
+            return "mismatch", row
+        return ("done" if row["status"] == "done" else "inflight"), row
+
+    def finish_command(self, account_id: int, key: str, response_status: int, response_json: str,
+                       response_media_type: str) -> None:
+        """Fecha a reserva com o desfecho terminal (2xx, 4xx ou 5xx): retry vira replay."""
+        with self._lock:
+            self._db.execute(
+                "UPDATE commands SET status='done', response_status=?, response_json=?, response_media_type=?,"
+                " updated_at=? WHERE account_id=? AND key=?",
+                (response_status, response_json, response_media_type, str(time.time()), account_id, key))
+            self._db.commit()
+
+    def command_row(self, account_id: int, key: str) -> dict | None:
+        with self._lock:
+            r = self._db.execute("SELECT * FROM commands WHERE account_id=? AND key=?", (account_id, key)).fetchone()
+        return dict(r) if r else None
 
     # ----------------------------------------------------------- migração do .env
     def import_env_once(self) -> int:

@@ -14,6 +14,7 @@ from telemetry import create_app
 
 KEY = "chave-de-teste"
 H = {"Authorization": f"Bearer {KEY}"}
+IKEY = {"X-Idempotency-Key": "teste-idem-equip-0001"}   # P2: equip é rota de dinheiro
 TOKEN = "tok_" + "z" * 30
 
 
@@ -93,7 +94,7 @@ def test_select_hunt_rejects_unknown_and_offline(env):
 
 def test_equip_ball_sends_full_automation_and_buys_when_empty(env):
     c, conn, acc_id, store = env
-    r = c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "ball", "id": 4}, headers=H).json()
+    r = c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "ball", "id": 4}, headers={**H, **IKEY}).json()
     assert r["ok"] and r["stock"] == 0 and r["willBuy"] is True and r["buyable"] is True
     auto = [m for m in conn.hunt._ws.sent if m["t"] == "auto.set"][0]
     # só ballIds muda; o resto da automação segue como o jogo mandou
@@ -108,7 +109,7 @@ def test_equip_ball_sends_full_automation_and_buys_when_empty(env):
 def test_equip_potion_with_stock_does_not_buy(env):
     c, conn, acc_id, _ = env
     conn.estado["items"]["202"] = 5000
-    r = c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "potion", "id": 202}, headers=H).json()
+    r = c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "potion", "id": 202}, headers={**H, **IKEY}).json()
     assert r["ok"] and r["willBuy"] is False
     assert not [m for m in conn.hunt._ws.sent if m["t"] == "shop.buy"]
     assert conn.acc.potion_id == 202
@@ -116,14 +117,16 @@ def test_equip_potion_with_stock_does_not_buy(env):
 
 def test_equip_beast_ball_is_not_buyable(env):
     c, conn, acc_id, _ = env
-    r = c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "ball", "id": 5}, headers=H).json()
+    r = c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "ball", "id": 5}, headers={**H, **IKEY}).json()
     assert r["ok"] and r["buyable"] is False and r["willBuy"] is False
 
 
 def test_equip_rejects_invalid_item(env):
     c, _, acc_id, _ = env
-    assert c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "ball", "id": 99}, headers=H).status_code == 400
-    assert c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "potion", "id": 1}, headers=H).status_code == 400
+    # chaves distintas: cada pedido é um comando novo (a mesma chave com outro payload vira 409, por desenho)
+    assert c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "ball", "id": 99}, headers={**H, **IKEY}).status_code == 400
+    assert c.post(f"/api/accounts/{acc_id}/equip", json={"kind": "potion", "id": 1},
+                  headers={**H, "X-Idempotency-Key": "teste-idem-equip-0002"}).status_code == 400
 
 
 def test_snapshot_lists_equip_options(env):

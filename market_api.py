@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
 from auth import Auth
+import idempotency
 import market_hub
 import market_stats
 from market import MarketError
@@ -413,15 +414,20 @@ def register_market_routes(app: FastAPI, manager: "AccountManager", store: "Stor
         """Compra manual de um anúncio, pelo painel (o painel confirma com o usuário antes)."""
         if (r := guard(request, tok)):
             return r
-        c = svc.pick(body.account_id)
-        if c is None:
-            return JSONResponse({"error": "a conta escolhida está offline"}, status_code=409)
-        try:
-            res = await c.market.comprar(body.listing_id, body.qty, body.price, body.moeda)
-        except MarketError as e:
-            return fail(e)
-        store.add_market_log(body.account_id, None, res["status"],
-                             f"compra manual #{body.listing_id} ×{body.qty} a {body.price} ({body.moeda}): {res['status']}")
-        return res
+
+        async def _run():
+            c = svc.pick(body.account_id)
+            if c is None:
+                return JSONResponse({"error": "a conta escolhida está offline"}, status_code=409)
+            try:
+                res = await c.market.comprar(body.listing_id, body.qty, body.price, body.moeda)
+            except MarketError as e:
+                return fail(e)
+            store.add_market_log(body.account_id, None, res["status"],
+                                 f"compra manual #{body.listing_id} ×{body.qty} a {body.price} ({body.moeda}): {res['status']}")
+            return res
+
+        # Dinheiro: exige X-Idempotency-Key; o replay devolve a compra já feita sem entrar no sorteio de novo.
+        return await idempotency.execute(request, store, body.account_id, _run, required=True)
 
     return svc

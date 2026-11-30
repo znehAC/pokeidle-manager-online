@@ -17,6 +17,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+import idempotency
 from sprite_outfit import look_of
 
 if TYPE_CHECKING:
@@ -147,33 +148,45 @@ def register_pvp_routes(app: FastAPI, manager: "AccountManager", store: "Store",
     async def pvp_auto_all(body: AutoIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        n = 0
-        for c in manager.connections():
-            _set_auto(c, body.on)
-            n += 1
-        return {"ok": True, "accounts": n}
+
+        async def _run():
+            n = 0
+            for c in manager.connections():
+                _set_auto(c, body.on)
+                n += 1
+            return {"ok": True, "accounts": n}
+
+        return await idempotency.execute(request, store, 0, _run, required=False)
 
     @app.post("/api/pvp/{acc_id}/auto")
     async def pvp_auto(acc_id: int, body: AutoIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        c = manager.get(acc_id)
-        if c is None:
-            return JSONResponse({"error": "Conta não encontrada ou desligada."}, status_code=404)
-        _set_auto(c, body.on)
-        return {"ok": True, "auto": body.on}
+
+        async def _run():
+            c = manager.get(acc_id)
+            if c is None:
+                return JSONResponse({"error": "Conta não encontrada ou desligada."}, status_code=404)
+            _set_auto(c, body.on)
+            return {"ok": True, "auto": body.on}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
 
     @app.post("/api/pvp/{acc_id}/queue")
     async def pvp_queue(acc_id: int, body: QueueIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):
             return denied
-        c = manager.get(acc_id)
-        if c is None or not c.can_send:
-            return JSONResponse({"error": REASONS["offline"], "code": "offline"}, status_code=409)
-        if body.action == "leave":
-            await c.pvp.leave()
+
+        async def _run():
+            c = manager.get(acc_id)
+            if c is None or not c.can_send:
+                return JSONResponse({"error": REASONS["offline"], "code": "offline"}, status_code=409)
+            if body.action == "leave":
+                await c.pvp.leave()
+                return {"ok": True}
+            why = await c.pvp.enter(int(c.estado.get("level") or 0))
+            if why:
+                return JSONResponse({"error": REASONS.get(why, why), "code": why}, status_code=409)
             return {"ok": True}
-        why = await c.pvp.enter(int(c.estado.get("level") or 0))
-        if why:
-            return JSONResponse({"error": REASONS.get(why, why), "code": why}, status_code=409)
-        return {"ok": True}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)

@@ -195,11 +195,14 @@ def test_history_route(env):
 
 def test_send_route(env):
     c, conn, acc_id, _ = env
-    r = c.post("/api/chat/send", json={"account": acc_id, "canal": "mundo", "texto": "oi gente"}, headers=H)
+    # P2: o envio é rota de dinheiro (mensagem pública, sem desfazer) — exige X-Idempotency-Key.
+    def k(n):
+        return {**H, "X-Idempotency-Key": f"teste-idem-chat-{n:04d}"}
+    r = c.post("/api/chat/send", json={"account": acc_id, "canal": "mundo", "texto": "oi gente"}, headers=k(1))
     assert r.json() == {"ok": True} and conn.hunt._ws.sent[-1]["texto"] == "oi gente"
-    r = c.post("/api/chat/send", json={"account": acc_id, "canal": "mundo", "texto": "de novo"}, headers=H)
+    r = c.post("/api/chat/send", json={"account": acc_id, "canal": "mundo", "texto": "de novo"}, headers=k(2))
     assert r.status_code == 429 and r.json()["code"] == "rate"
-    r = c.post("/api/chat/send", json={"account": 99, "canal": "mundo", "texto": "oi"}, headers=H)
+    r = c.post("/api/chat/send", json={"account": 99, "canal": "mundo", "texto": "oi"}, headers=k(3))
     assert r.status_code == 404
 
 

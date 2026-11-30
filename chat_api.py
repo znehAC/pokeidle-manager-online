@@ -16,6 +16,7 @@ from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+import idempotency
 from chat import CHANNELS, MAX_LEN, MIN_LEVEL, SEND_GAP_S, ChatError
 
 if TYPE_CHECKING:
@@ -37,6 +38,7 @@ class ChatSendIn(BaseModel):
 def register_chat_routes(app: FastAPI, manager: "AccountManager", auth: "Auth") -> None:
     hub = manager.chat
     community: dict = {}
+    store = manager.store   # idempotência das escritas (P2): a mesma chave não manda a mensagem 2×
 
     @app.get("/api/chat")
     async def chat_history(request: Request, tok: str | None = Query(None, alias="token"), canal: str = "mundo"):
@@ -51,16 +53,21 @@ def register_chat_routes(app: FastAPI, manager: "AccountManager", auth: "Auth") 
     async def chat_send(body: ChatSendIn, request: Request, tok: str | None = Query(None, alias="token")):
         if (denied := auth.guard(request, tok)):  # ação em nome de uma conta: exige login
             return denied
-        conn = manager.get(body.account)
-        if conn is None:
-            return JSONResponse({"error": "Conta não encontrada ou desligada.", "code": "account"}, status_code=404)
-        try:
-            await hub.send(conn, body.canal, body.texto)
-        except ChatError as e:
-            return JSONResponse({"error": e.text, "code": e.code, "wait": round(e.wait, 1)}, status_code=e.status)
-        except RuntimeError as e:
-            return JSONResponse({"error": str(e), "code": "offline"}, status_code=409)
-        return {"ok": True}
+
+        async def _run():
+            conn = manager.get(body.account)
+            if conn is None:
+                return JSONResponse({"error": "Conta não encontrada ou desligada.", "code": "account"}, status_code=404)
+            try:
+                await hub.send(conn, body.canal, body.texto)
+            except ChatError as e:
+                return JSONResponse({"error": e.text, "code": e.code, "wait": round(e.wait, 1)}, status_code=e.status)
+            except RuntimeError as e:
+                return JSONResponse({"error": str(e), "code": "offline"}, status_code=409)
+            return {"ok": True}
+
+        # Mensagem pública não tem desfazer: exige X-Idempotency-Key; o replay não reenvia.
+        return await idempotency.execute(request, store, body.account, _run, required=True)
 
     @app.websocket("/ws/chat")
     async def chat_ws(ws: WebSocket, tok: str | None = Query(None, alias="token")):

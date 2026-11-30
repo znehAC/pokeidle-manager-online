@@ -28,6 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import config
+import idempotency
 from connection import State
 from game_data import ball_name, item_meta
 from item_labels import display_name, is_zmove_item, item_icon_path, item_name
@@ -336,7 +337,7 @@ def create_app(
     if cors_origins:
         app.add_middleware(CORSMiddleware, allow_origins=cors_origins,
                            allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
-                           allow_headers=["Authorization", "Content-Type"])
+                           allow_headers=["Authorization", "Content-Type", "X-Idempotency-Key"])
 
     from auth import register_auth_routes
 
@@ -391,20 +392,26 @@ def create_app(
         no dashboard antes desta chamada; aqui só se executa o comando."""
         if (denied := auth.guard(request, tok)):  # ação: exige login mesmo sem senha exigida nas leituras
             return denied
-        targets = [c for c in get_conns() if account in (None, "", f"acc{c.acc.index}")]
-        if not targets:
-            return JSONResponse({"error": "conta não encontrada"}, status_code=404)
 
-        async def _sell_one(c: "AccountConnection") -> dict:
-            acc_id = f"acc{c.acc.index}"
-            try:
-                r = await c.shop.sell_all_pokemons()
-                return {"account": acc_id, "nick": c.acc.nick, "ok": True, **r}
-            except RuntimeError as e:
-                return {"account": acc_id, "nick": c.acc.nick, "ok": False, "error": str(e)}
+        async def _run():
+            targets = [c for c in get_conns() if account in (None, "", f"acc{c.acc.index}")]
+            if not targets:
+                return JSONResponse({"error": "conta não encontrada"}, status_code=404)
 
-        results = await asyncio.gather(*(_sell_one(c) for c in targets))
-        return {"results": results}
+            async def _sell_one(c: "AccountConnection") -> dict:
+                acc_id = f"acc{c.acc.index}"
+                try:
+                    r = await c.shop.sell_all_pokemons()
+                    return {"account": acc_id, "nick": c.acc.nick, "ok": True, **r}
+                except RuntimeError as e:
+                    return {"account": acc_id, "nick": c.acc.nick, "ok": False, "error": str(e)}
+
+            results = await asyncio.gather(*(_sell_one(c) for c in targets))
+            return {"results": results}
+
+        # Venda do Depot é irreversível: exige X-Idempotency-Key (replay não vende de novo).
+        return await idempotency.execute(request, store, idempotency.account_from_query(account), _run,
+                                         required=True)
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket, tok: str | None = Query(None, alias="token")):
