@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import idempotency
 from auth import Auth
@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 SITE = "https://pokeidle.io"
 HUNT_CONFIRM_TIMEOUT_S = 6.0   # o jogo confirma a troca com batalha.ev[].k == "hunt"
 PASS_CLAIM_TIMEOUT_S = 6.0      # o jogo confirma o resgate do passe com {"t": "passe", "resgate": ...}
+# Loja em diamante: allow-list fechada (só o que foi aprovado) e confirmação pelo `estado` que o servidor manda.
+LOJA_BUY_ALLOW = frozenset({"vip30", "atrasados"})
+LOJA_BUY_TIMEOUT_S = 15.0
 
 
 class HuntIn(BaseModel):
@@ -41,6 +44,18 @@ class OutlandTierIn(BaseModel):
 class EquipIn(BaseModel):
     kind: Literal["ball", "potion"]
     id: int
+
+
+class LojaBuyIn(BaseModel):
+    """Compra de produto da loja em diamante (`loja.comprar`, frame do próprio cliente).
+
+    `max_diamonds` é obrigatório: a rota nunca gasta mais do que quem chamou declarou.
+    `preco_visto` é o valor que o cliente do jogo mostra no card (o `atrasados` é
+    prorrateado; o servidor confere). A rota **não calcula preço** — só compara com o teto.
+    """
+    id: str = Field(min_length=1, max_length=64)
+    max_diamonds: int = Field(ge=0, le=100_000)
+    preco_visto: int | None = Field(None, ge=0, le=100_000)
 
 
 def hunt_catalog(conn: AccountConnection) -> list[dict]:
@@ -338,4 +353,89 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
             return {"ok": True, "stock": stock, "willBuy": will_buy, "restockEnabled": enabled, "buyable": buyable}
 
         # Equipar pode disparar reposição (compra): exige X-Idempotency-Key; o replay não repõe de novo.
+        return await idempotency.execute(request, store, acc_id, _run, required=True)
+
+
+    @app.post("/api/accounts/{acc_id}/loja/comprar")
+    async def loja_comprar(acc_id: int, body: LojaBuyIn, request: Request,
+                           tok: str | None = Query(None, alias="token")):
+        """Compra UM produto da loja em diamante (`loja.comprar`, o mesmo frame do cliente).
+
+        Falha fechado e em voz alta: allow-list fechada, teto obrigatório (`max_diamonds`),
+        saldo conferido no `estado` do jogo, e NENHUM retry — uma chamada, um frame. A
+        confirmação é o `estado` que o servidor manda depois (diamonds/loja); sem ele a
+        resposta é 504 `compra_nao_confirmada` e quem chamou lê o saldo antes de decidir.
+        """
+        if (r := guard(request, tok)):
+            return r
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
+            if not conn.can_send:
+                return JSONResponse({"error": "A conta está offline."}, status_code=409)
+            if body.id not in LOJA_BUY_ALLOW:
+                return JSONResponse({"error": "produto fora da allow-list",
+                                     "code": "produto_nao_permitido",
+                                     "allow": sorted(LOJA_BUY_ALLOW)}, status_code=409)
+
+            est = conn.estado
+            eu = est.get("eu") or {}
+            # O catálogo vem no topo do welcome (`welcome.lojaProdutos`), fora do `estado`;
+            # `conn.loja_produtos` é o cache dele. O `estado` só é consultado como fallback.
+            produtos = (conn.loja_produtos or est.get("lojaProdutos")
+                        or eu.get("lojaProdutos") or [])
+            prod = next((p for p in produtos if isinstance(p, dict) and p.get("id") == body.id), None)
+            if prod is None:
+                return JSONResponse({"error": "produto não está no estado do jogo",
+                                     "code": "produto_ausente_do_estado"}, status_code=409)
+            # Preço: o do estado para o VIP; o que o card mostrou (`preco_visto`) para o prorrateado.
+            preco = body.preco_visto if body.id == "atrasados" else int(prod.get("preco") or 0)
+            if not preco or preco <= 0:
+                return JSONResponse({"error": "preço desconhecido; não compra às cegas",
+                                     "code": "preco_indeterminado"}, status_code=409)
+            if preco > body.max_diamonds:
+                return JSONResponse({"error": "preço acima do teto declarado", "code": "acima_do_teto",
+                                     "preco": preco, "max_diamonds": body.max_diamonds}, status_code=409)
+
+            before = int(est.get("diamonds", eu.get("diamonds", 0)) or 0)
+            if before < preco:
+                return JSONResponse({"error": "saldo insuficiente", "code": "saldo_insuficiente",
+                                     "diamonds": before, "preco": preco}, status_code=409)
+
+            loja0 = est.get("loja") or {}
+            vip0 = loja0.get("vipAte") or 0
+            atr0 = loja0.get("atrasados")
+            if body.id == "atrasados":
+                alvo = (atr0 or {}).get("alvo") if isinstance(atr0, dict) else None
+                if alvo and int(alvo) > int(est.get("level") or 0):
+                    return JSONResponse({"error": "boost dos atrasados já está ativo",
+                                         "code": "ja_ativo", "alvo": alvo}, status_code=409)
+
+            frame: dict = {"t": "loja.comprar", "id": body.id}
+            if body.preco_visto is not None:
+                frame["precoVisto"] = body.preco_visto
+            await conn.send_frame(frame)
+
+            # Confirmação autoritativa: o `estado` do servidor. Um poll, sem reenvio.
+            for _ in range(int(LOJA_BUY_TIMEOUT_S / 0.25)):
+                await asyncio.sleep(0.25)
+                est = conn.estado
+                loja = est.get("loja") or {}
+                after = int(est.get("diamonds", (est.get("eu") or {}).get("diamonds", 0)) or 0)
+                vip = loja.get("vipAte") or 0
+                atr = loja.get("atrasados")
+                if after != before or vip != vip0 or atr != atr0:
+                    return {"ok": True, "confirmed": True, "id": body.id, "preco": preco,
+                            "diamonds_before": before, "diamonds_after": after,
+                            "spent": before - after, "vip_ate": vip, "atrasados": atr}
+
+            return JSONResponse({"error": "o servidor não confirmou a compra (estado sem mudança)",
+                                 "code": "compra_nao_confirmada", "id": body.id, "preco": preco,
+                                 "diamonds_before": before,
+                                 "diamonds_after": int(conn.estado.get("diamonds") or 0)},
+                                status_code=504)
+
+        # Gasta diamante: exige X-Idempotency-Key; o replay devolve a resposta gravada, sem novo frame.
         return await idempotency.execute(request, store, acc_id, _run, required=True)

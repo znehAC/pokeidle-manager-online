@@ -311,6 +311,8 @@ class AccountConnection:
         # que só vem no welcome e não é persistida; cacheado verbatim p/ o account_snapshot.
         self.lives_links: dict = {"twitch": None, "kick": None}
         self.hunts: list = []
+        # welcome.lojaProdutos (topo do welcome, fora do `estado`): preços dos produtos de diamante.
+        self.loja_produtos: list = []
         self.mercado_cfg: dict = {}               # welcome.mercado (catálogo, preços mínimos...)
         self._rare_last: dict[int, int] | None = None   # baseline dos itens raros do servidor (ids >= 70000)
         self.pass_claim: dict | None = None        # último resgate do passe (resposta do jogo)
@@ -400,6 +402,13 @@ class AccountConnection:
         self.estado.update(welcome.get("estado", {}))
         self.hunts.clear()
         self.hunts.extend(welcome.get("hunts", []))
+        # Catálogo de produtos em diamante: vem no TOPO do welcome (`welcome.lojaProdutos`),
+        # fora do `estado`. Se um welcome não trouxer a chave, mantém o último conhecido.
+        lp = welcome.get("lojaProdutos")
+        if lp is None:
+            lp = (welcome.get("estado") or {}).get("lojaProdutos")
+        if lp is not None:
+            self.loja_produtos = [p for p in lp if isinstance(p, dict)]
         self.itens_nossos = {int(i["id"]): i for i in welcome.get("itensNossos", [])
                              if isinstance(i, dict) and "id" in i}
         self.outland_tiers = normalize_tiers(welcome.get("outlandTiers"))
