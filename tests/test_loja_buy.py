@@ -249,6 +249,73 @@ def test_loot_no_meio_do_poll_nao_certifica(env):
     assert len(ws.sent) == 1
 
 
+def test_504_sem_saldo_medido_reporta_null_nunca_zero(env):
+    """Welcome parcial no meio do poll pode apagar `diamonds`: o 504 reporta `null`, nunca 0."""
+    def efeito(conn):
+        conn.estado.pop("diamonds", None)
+        conn.estado.pop("eu", None)
+
+    ws = bind(env, efeito)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(16),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 504, r.text
+    body = r.json()
+    assert body["code"] == "compra_nao_confirmada"
+    assert body["outcome"] == "unknown"                          # desfecho desconhecido, não falha
+    assert "confirmed" not in body                               # não certifica nada
+    assert body["diamonds_before"] == 1010
+    assert body["diamonds_after"] is None                        # não medido ≠ 0
+    assert body["preco"] == 10 and body["max_diamonds"] == 1010
+    assert "releia o saldo" in body["error"] and "não reenvie" in body["error"]
+    assert "releia o saldo" in body["acao"]
+    assert len(ws.sent) == 1
+
+
+def test_504_le_o_saldo_de_eu_quando_o_topo_some(env):
+    """Saldo só em `eu` (welcome parcial): o 504 reporta o valor medido, não 0."""
+    def efeito(conn):
+        d = conn.estado.pop("diamonds", None)
+        conn.estado.setdefault("eu", {})["diamonds"] = d
+
+    ws = bind(env, efeito)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(17),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 504, r.text
+    assert r.json()["diamonds_after"] == 1010                    # medido em `eu`, não 0
+    assert len(ws.sent) == 1
+
+
+def test_504_gravado_replay_devolve_o_mesmo_504_sem_segundo_frame(env):
+    """Desfecho `unknown` fica gravado como desfecho: a mesma chave devolve o 504, sem frame novo."""
+    ws = bind(env, lambda conn: None)
+    pedido = {"id": "vip30", "max_diamonds": 1010}
+    a = env.client.post("/api/accounts/1/loja/comprar", headers=hk(18), json=pedido)
+    b = env.client.post("/api/accounts/1/loja/comprar", headers=hk(18), json=pedido)
+    assert a.status_code == b.status_code == 504, (a.text, b.text)
+    assert b.json() == a.json()
+    assert b.json()["outcome"] == "unknown"
+    assert b.headers.get("X-Idempotent-Replay") == "true"
+    assert len(ws.sent) == 1                                     # o replay não manda frame
+
+
+def test_credito_entre_produto_e_debito_nao_vira_502(env):
+    """Produto entregue e +50 de crédito antes do débito: 504 `unknown`, nunca 502 (regressão barrada)."""
+    def efeito(conn):
+        loja = conn.estado.setdefault("loja", {})
+        conn.estado["diamonds"] = conn.estado["diamonds"] + 50    # crédito/loot, sem débito
+        loja["vipAte"] = int(time.time() * 1000) + 30 * 86400_000
+
+    ws = bind(env, efeito)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(19),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 504, r.text                          # não é divergência: é unknown
+    body = r.json()
+    assert body["code"] == "compra_nao_confirmada" and body["outcome"] == "unknown"
+    assert "confirmed" not in body
+    assert body["diamonds_after"] == 1060                        # o valor medido, sem inventar
+    assert len(ws.sent) == 1
+
+
 def test_preco_visto_so_no_frame_do_atrasados(env):
     """O frame do VIP é `{t, id}`, como no cliente; `preco_visto` de fora é ignorado nele."""
     ws = bind(env, _vip)

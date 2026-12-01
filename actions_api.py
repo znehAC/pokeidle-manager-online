@@ -365,8 +365,8 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
         saldo conferido no `estado` do jogo, e NENHUM retry — uma chamada, um frame. A
         confirmação exige a evidência do produto (`vipAte` avançando, `atrasados` ativo) e a
         cobrança exata (dentro do teto, sem saldo negativo); sem ela a resposta é 504
-        `compra_nao_confirmada`, e cobrança divergente é 502 `cobranca_divergente`. Quem
-        chamou lê o saldo antes de decidir.
+        `compra_nao_confirmada` com desfecho `unknown` (saldo não medido vem `null`, nunca 0),
+        e cobrança divergente é 502 `cobranca_divergente`. Quem chamou lê o saldo antes de decidir.
         """
         if (r := guard(request, tok)):
             return r
@@ -437,16 +437,27 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 await asyncio.sleep(0.25)
                 est = conn.estado
                 loja = est.get("loja") or {}
-                after = int(est.get("diamonds", (est.get("eu") or {}).get("diamonds", 0)) or 0)
+                # Saldo medido ou None: um welcome parcial pode apagar `diamonds` no meio do poll,
+                # e "não medido" não é zero (0 viraria uma cobrança falsa ou uma conta "zerada").
+                d = est.get("diamonds")
+                if d is None:
+                    d = (est.get("eu") or {}).get("diamonds")
+                after = int(d) if d is not None else None
                 vip = loja.get("vipAte") or 0
                 atr = loja.get("atrasados")
                 if body.id == "vip30":
                     produto_ok = vip > vip0
                 else:
                     produto_ok = isinstance(atr, dict) and bool(atr) and atr != atr0
-                if not produto_ok or after == before:
+                # Sem produto ou sem saldo medido não há o que certificar: segue no poll, sem frame novo.
+                if not produto_ok or after is None or after == before:
                     continue
                 spent = before - after
+                if spent <= 0:
+                    # O diamante não desceu: crédito/loot pode ter chegado entre a entrega do
+                    # produto e o débito. Enquanto a cobrança não aparece é 504 `unknown`, nunca
+                    # 502 — afirmar divergência aqui é falso positivo (regressão barrada).
+                    continue
                 if spent != preco or spent > body.max_diamonds or after < 0:
                     return JSONResponse({"error": "cobrança divergiu do preço declarado",
                                          "code": "cobranca_divergente", "confirmed": False,
@@ -458,11 +469,22 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                         "diamonds_before": before, "diamonds_after": after,
                         "spent": spent, "vip_ate": vip, "atrasados": atr}
 
-            return JSONResponse({"error": "o servidor não confirmou a compra (estado sem mudança)",
-                                 "code": "compra_nao_confirmada", "id": body.id, "preco": preco,
-                                 "diamonds_before": before,
-                                 "diamonds_after": int(conn.estado.get("diamonds") or 0)},
-                                status_code=504)
+            # Desfecho DESCONHECIDO, nunca falha da compra: o dinheiro pode ter saído sem a
+            # evidência do produto ter chegado. O corpo manda reler o saldo e proíbe o reenvio;
+            # o replay da mesma chave devolve este 504 gravado, sem segundo frame.
+            est_final = conn.estado
+            d_final = est_final.get("diamonds")
+            if d_final is None:
+                d_final = (est_final.get("eu") or {}).get("diamonds")
+            return JSONResponse({
+                "error": "o servidor não confirmou a compra (sem evidência de produto e cobrança);"
+                         " releia o saldo e não reenvie",
+                "code": "compra_nao_confirmada", "outcome": "unknown",
+                "id": body.id, "preco": preco, "max_diamonds": body.max_diamonds,
+                "diamonds_before": before,
+                "diamonds_after": int(d_final) if d_final is not None else None,
+                "acao": "releia o saldo (GET /api/telemetry) e não reenvie esta compra",
+            }, status_code=504)
 
         # Gasta diamante: exige X-Idempotency-Key; o replay devolve a resposta gravada, sem novo frame.
         return await idempotency.execute(request, store, acc_id, _run, required=True)
