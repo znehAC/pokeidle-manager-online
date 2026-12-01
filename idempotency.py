@@ -40,15 +40,30 @@ def account_from_query(account: str | None) -> int:
     return int(digits) if digits else 0
 
 
-def payload_hash(request, body: bytes, account_id: int) -> str:
-    """sha256 de "MÉTODO caminho?query_ordenada corpo conta" — o mesmo pedido dá o mesmo hash.
+def canonical_body(body: bytes) -> bytes:
+    """Corpo em forma canônica para o hash: JSON válido vira `json.dumps(sort_keys, separators)`
+    em UTF-8 (ordem de chave e espaçamento não mudam o hash); corpo que não parseia fica em
+    BYTES CRUS — dois inválidos diferentes nunca colidem (sem `errors="replace"`)."""
+    try:
+        return json.dumps(json.loads(body), sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False).encode()
+    except ValueError:  # JSONDecodeError / UnicodeDecodeError: não é JSON, hasheia os bytes
+        return body
 
-    O corpo entra em BYTES (sem decodificar): dois corpos diferentes nunca colidem pelo
-    `errors="replace"`, e o hash cobre exatamente o que vai ser executado.
+
+def payload_hash(request, body: bytes, account_id: int) -> str:
+    """sha256 de "MÉTODO caminho?query_ordenada <corpo canônico> <conta>" em UTF-8.
+
+    Fórmula exata (o Porteiro repete do outro lado):
+        query   = "&".join(f"{k}={v}" for k, v in sorted(query_params.multi_items()))
+        payload = json.dumps(json.loads(body), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+                  (ou `body` cru quando o corpo não é JSON)
+        sha256(f"{method} {path}?{query} ".encode() + payload + f" {account_id}".encode())
     """
+    payload = canonical_body(body)
     query = "&".join(f"{k}={v}" for k, v in sorted(request.query_params.multi_items()))
     head = f"{request.method} {request.url.path}?{query} ".encode()
-    return hashlib.sha256(head + body + f" {account_id}".encode()).hexdigest()
+    return hashlib.sha256(head + payload + f" {account_id}".encode()).hexdigest()
 
 
 def _error(status: int, code: str, detail: str) -> JSONResponse:
@@ -75,9 +90,13 @@ async def execute(request, store, account_id: int, run: Callable[[], Awaitable[A
 
     `required=True`: sem header → 400 `missing_idempotency_key` (rotas de dinheiro/irreversível).
     `required=False`: sem header → comportamento de hoje, sem reserva (rotas de jogo opcionais).
-    Sem Store (app sem banco) a rota segue como antes: não há onde reservar.
+    Sem Store (app sem banco) rota obrigatória NÃO executa (fail-closed, 503): sem reserva não há
+    como impedir efeito duplicado; rota opcional segue como antes.
     """
     if store is None:
+        if required:
+            return _error(503, "idempotency_unavailable",
+                          "Idempotência indisponível: aplicação sem banco não executa esta rota.")
         return await run()
     raw = request.headers.get(HEADER)
     if raw is None:

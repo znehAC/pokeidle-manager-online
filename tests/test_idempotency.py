@@ -315,3 +315,65 @@ def test_optional_route_honours_the_header_and_without_it_stays_as_before(env):
     r = env.client.post(url, json={"on": False}, headers=hk(12))
     assert r.status_code == 200 and r.headers["X-Idempotent-Replay"] == "true"
     assert updates == [env.acc1, env.acc1]   # o replay não grava de novo
+
+
+# ------------------------------------------------------------ F3: hash canônico e fail-closed
+def test_same_json_reordered_or_reformatted_replays(env):
+    conn = env.mgr.get(env.acc1)
+    ws = conn.market._ws
+    calls = []
+
+    async def comprar(listing_id, qtd, preco, moeda):
+        calls.append((listing_id, qtd, preco, moeda))
+        await ws.send(json.dumps({"t": "market.comprar", "id": listing_id}))
+        return {"status": "comprado", "total": preco * qtd}
+
+    conn.market.comprar = comprar
+    headers = {**hk(21), "Content-Type": "application/json"}
+    # Mesmo JSON, ordem de chave e espaçamento diferentes: hash canônico ⇒ replay, não 409.
+    acc = str(env.acc1)
+    raw1 = '{"listing_id":7,"qty":2,"price":10,"moeda":"gold","account_id":' + acc + "}"
+    raw2 = '{ "account_id": ' + acc + ', "moeda" : "gold", "price": 10, "qty": 2, "listing_id": 7 }'
+    r1 = env.client.post("/api/market/buy", content=raw1, headers=headers)
+    r2 = env.client.post("/api/market/buy", content=raw2, headers=headers)
+    assert r1.status_code == r2.status_code == 200
+    assert r1.json() == r2.json()
+    assert len(calls) == 1
+    assert [m["t"] for m in ws.sent].count("market.comprar") == 1
+    assert r2.headers["X-Idempotent-Replay"] == "true"
+
+
+def test_non_json_body_hash_uses_raw_bytes(env):
+    conn = env.mgr.get(env.acc1)
+    calls = []
+
+    async def sell():
+        calls.append(1)
+        return {"label": "Magikarp", "qty": 1, "gained": 10}
+
+    conn.shop.sell_all_pokemons = sell
+    url = "/api/sell-depot"
+    params = {"account": f"acc{env.acc1}"}
+    headers = {**hk(22), "Content-Type": "application/octet-stream"}
+    r1 = env.client.post(url, params=params, content=b"\xff\xfe", headers=headers)
+    r2 = env.client.post(url, params=params, content=b"\xfe\xfd", headers=headers)
+    assert r1.status_code == 200
+    assert r2.status_code == 409
+    assert r2.json()["code"] == "idempotency_key_reused"
+    assert len(calls) == 1
+
+
+def test_missing_store_fails_closed_on_required_route(env):
+    calls = []
+
+    async def sell():
+        calls.append(1)
+        return {"label": "Magikarp", "qty": 1, "gained": 10}
+
+    env.mgr.get(env.acc1).shop.sell_all_pokemons = sell
+    app = create_app(env.mgr.connections, Auth(env.store, exposed=False, env_token=APIKEY))  # sem manager/store
+    client = TestClient(app)
+    r = client.post("/api/sell-depot", params={"account": f"acc{env.acc1}"}, headers=H)
+    assert r.status_code == 503
+    assert r.json()["code"] == "idempotency_unavailable"
+    assert calls == []
