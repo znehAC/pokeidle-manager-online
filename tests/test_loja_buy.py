@@ -188,7 +188,7 @@ def test_apply_welcome_cacheia_catalogo_do_topo_e_da_rota(env):
     })
     assert [p["id"] for p in conn.loja_produtos] == ["vip30", "atrasados"]
 
-    ws = bind(env, _vip)
+    bind(env, _vip)
     r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(10),
                         json={"id": "vip30", "max_diamonds": 1010})
     assert r.status_code == 200, r.text
@@ -200,3 +200,70 @@ def test_welcome_sem_catalogo_mantem_o_ultimo(env):
     antes = list(conn.loja_produtos)
     conn._apply_welcome({"estado": {"level": 76, "diamonds": 1010, "loja": {}}, "hunts": []})
     assert conn.loja_produtos == antes
+
+
+def _cobra(conn, valor: int, produto: str = "vip"):
+    """Efeito que cobra um valor qualquer e entrega o produto — para a guarda de confirmação."""
+    loja = conn.estado.setdefault("loja", {})
+    conn.estado["diamonds"] = conn.estado["diamonds"] - valor
+    if produto == "vip":
+        loja["vipAte"] = int(time.time() * 1000) + 30 * 86400_000
+    else:
+        loja["atrasados"] = {"alvo": 3093, "mult": 500}
+
+
+def test_cobranca_acima_do_teto_vira_502(env):
+    """Produto entregue, mas cobrado acima do teto declarado: 502, nunca `confirmed`."""
+    env.conn.estado["diamonds"] = 6000
+    ws = bind(env, lambda conn: _cobra(conn, 1500))
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(11),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 502, r.text
+    body = r.json()
+    assert body["code"] == "cobranca_divergente" and body["confirmed"] is False
+    assert body["spent"] == 1500 and body["max_diamonds"] == 1010
+    assert body["diamonds_after"] >= 0
+    assert len(ws.sent) == 1                                     # um frame, nenhum reenvio
+
+
+def test_saldo_negativo_vira_502(env):
+    """Cobrança que deixa o saldo negativo não certifica nada."""
+    ws = bind(env, lambda conn: _cobra(conn, 5000))
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(12),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 502, r.text
+    body = r.json()
+    assert body["code"] == "cobranca_divergente" and body["confirmed"] is False
+    assert body["diamonds_after"] == -3990 and body["spent"] == 5000
+    assert len(ws.sent) == 1
+
+
+def test_loot_no_meio_do_poll_nao_certifica(env):
+    """+50 de loot durante o poll muda `diamonds` mas não é evidência de produto: sem certificar."""
+    ws = bind(env, lambda conn: conn.estado.__setitem__("diamonds", conn.estado["diamonds"] + 50))
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(13),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 504, r.text
+    assert r.json()["code"] == "compra_nao_confirmada"
+    assert r.json().get("confirmed") is not True
+    assert len(ws.sent) == 1
+
+
+def test_preco_visto_so_no_frame_do_atrasados(env):
+    """O frame do VIP é `{t, id}`, como no cliente; `preco_visto` de fora é ignorado nele."""
+    ws = bind(env, _vip)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(14),
+                        json={"id": "vip30", "max_diamonds": 1010, "preco_visto": 5})
+    assert r.status_code == 200, r.text
+    assert ws.sent == [{"t": "loja.comprar", "id": "vip30"}]
+    assert r.json()["preco"] == 10 and r.json()["spent"] == 10   # preço do catálogo, não o card
+
+
+def test_preco_visto_acima_do_catalogo_e_limitado(env):
+    """O card não pode cobrar acima do preço que o catálogo publica para o produto."""
+    ws = bind(env, _atrasados)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(15),
+                        json={"id": "atrasados", "max_diamonds": 1010, "preco_visto": 1005})
+    assert r.status_code == 200, r.text
+    assert ws.sent == [{"t": "loja.comprar", "id": "atrasados", "precoVisto": 1000}]
+    assert r.json()["preco"] == 1000 and r.json()["spent"] == 1000

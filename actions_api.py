@@ -363,8 +363,10 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
 
         Falha fechado e em voz alta: allow-list fechada, teto obrigatório (`max_diamonds`),
         saldo conferido no `estado` do jogo, e NENHUM retry — uma chamada, um frame. A
-        confirmação é o `estado` que o servidor manda depois (diamonds/loja); sem ele a
-        resposta é 504 `compra_nao_confirmada` e quem chamou lê o saldo antes de decidir.
+        confirmação exige a evidência do produto (`vipAte` avançando, `atrasados` ativo) e a
+        cobrança exata (dentro do teto, sem saldo negativo); sem ela a resposta é 504
+        `compra_nao_confirmada`, e cobrança divergente é 502 `cobranca_divergente`. Quem
+        chamou lê o saldo antes de decidir.
         """
         if (r := guard(request, tok)):
             return r
@@ -390,8 +392,15 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
             if prod is None:
                 return JSONResponse({"error": "produto não está no estado do jogo",
                                      "code": "produto_ausente_do_estado"}, status_code=409)
-            # Preço: o do estado para o VIP; o que o card mostrou (`preco_visto`) para o prorrateado.
-            preco = body.preco_visto if body.id == "atrasados" else int(prod.get("preco") or 0)
+            # Preço: o do estado para o VIP; o que o card mostrou (`preco_visto`) para o prorrateado,
+            # nunca acima do preço que o catálogo publica para o produto (o card é o prorrateado, o
+            # catálogo é o teto). Sem preço legível, não compra.
+            if body.id == "atrasados":
+                visto = int(body.preco_visto or 0)
+                teto_catalogo = int(prod.get("preco") or 0)
+                preco = min(visto, teto_catalogo) if (visto and teto_catalogo) else visto
+            else:
+                preco = int(prod.get("preco") or 0)
             if not preco or preco <= 0:
                 return JSONResponse({"error": "preço desconhecido; não compra às cegas",
                                      "code": "preco_indeterminado"}, status_code=409)
@@ -414,11 +423,16 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                                          "code": "ja_ativo", "alvo": alvo}, status_code=409)
 
             frame: dict = {"t": "loja.comprar", "id": body.id}
-            if body.preco_visto is not None:
-                frame["precoVisto"] = body.preco_visto
+            # Só o `atrasados` manda `precoVisto` (é o preço prorrateado que o card mostrou);
+            # o frame do VIP é `{t, id}`, como no cliente do jogo.
+            if body.id == "atrasados":
+                frame["precoVisto"] = preco
             await conn.send_frame(frame)
 
             # Confirmação autoritativa: o `estado` do servidor. Um poll, sem reenvio.
+            # Só certifica com a evidência do PRODUTO (vipAte avançando / atrasados ativo) E o
+            # dinheiro fechando: uma cobrança exata, dentro do teto e sem saldo negativo. Mudança
+            # qualquer em `diamonds`/`loja` (loot, outro efeito) não certifica compra nenhuma.
             for _ in range(int(LOJA_BUY_TIMEOUT_S / 0.25)):
                 await asyncio.sleep(0.25)
                 est = conn.estado
@@ -426,10 +440,23 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 after = int(est.get("diamonds", (est.get("eu") or {}).get("diamonds", 0)) or 0)
                 vip = loja.get("vipAte") or 0
                 atr = loja.get("atrasados")
-                if after != before or vip != vip0 or atr != atr0:
-                    return {"ok": True, "confirmed": True, "id": body.id, "preco": preco,
-                            "diamonds_before": before, "diamonds_after": after,
-                            "spent": before - after, "vip_ate": vip, "atrasados": atr}
+                if body.id == "vip30":
+                    produto_ok = vip > vip0
+                else:
+                    produto_ok = isinstance(atr, dict) and bool(atr) and atr != atr0
+                if not produto_ok or after == before:
+                    continue
+                spent = before - after
+                if spent != preco or spent > body.max_diamonds or after < 0:
+                    return JSONResponse({"error": "cobrança divergiu do preço declarado",
+                                         "code": "cobranca_divergente", "confirmed": False,
+                                         "id": body.id, "preco": preco,
+                                         "diamonds_before": before, "diamonds_after": after,
+                                         "spent": spent, "max_diamonds": body.max_diamonds},
+                                        status_code=502)
+                return {"ok": True, "confirmed": True, "id": body.id, "preco": preco,
+                        "diamonds_before": before, "diamonds_after": after,
+                        "spent": spent, "vip_ate": vip, "atrasados": atr}
 
             return JSONResponse({"error": "o servidor não confirmou a compra (estado sem mudança)",
                                  "code": "compra_nao_confirmada", "id": body.id, "preco": preco,
