@@ -278,6 +278,9 @@ class AccountConnection:
         self._last_frame = time.monotonic()
         self._no_proxy = account.proxy is None
         self.estado: dict = {}   # snapshot do welcome, mutado pelo HuntManager
+        # vínculo Twitch/Kick do jogo (welcome.estado.twitch/kick): flag de servidor
+        # que só vem no welcome e não é persistida; cacheado verbatim p/ o account_snapshot.
+        self.lives_links: dict = {"twitch": None, "kick": None}
         self.hunts: list = []
         self.mercado_cfg: dict = {}               # welcome.mercado (catálogo, preços mínimos...)
         self._rare_last: dict[int, int] | None = None   # baseline dos itens raros do servidor (ids >= 70000)
@@ -339,6 +342,44 @@ class AccountConnection:
         log.info("[%s] %-15s ip=%s proxy=%s %s", self.acc.name, state.value,
                  self.exit_ip, proxy_label, msg)
         self._alert_state(state, reason)
+
+    def note_lives_links(self, welcome: dict) -> None:
+        """Cacheia o vínculo Twitch/Kick do jogo, verbatim do `welcome`.
+
+        No welcome esses campos de conta vivem no **topo** de `estado`
+        (`estado.twitch` / `estado.kick`); `estado.eu.*` é fallback — mesma
+        convenção do `_dump_welcome`. O vínculo é flag de servidor e não é
+        persistido em lugar nenhum, então guardar aqui é o que faz o
+        `account_snapshot` (e, por ele, o `mesa_state`) carregar `twitch`/`kick`
+        a cada frame. `None` antes do primeiro welcome; um welcome novo
+        substitui o valor anterior (não fica grudado).
+        """
+        est = welcome.get("estado") or {}
+        eu = est.get("eu") or {}
+        self.lives_links = {
+            "twitch": est.get("twitch", eu.get("twitch")),
+            "kick": est.get("kick", eu.get("kick")),
+        }
+
+    def _apply_welcome(self, welcome: dict) -> None:
+        """Aplica o welcome na conta: estado/hunts/catálogos + vínculo Twitch/Kick.
+
+        in-place: `self.estado`/`self.hunts` são os mesmos objetos que o
+        HuntManager já referencia (passados por `self.hunt` no `__init__`).
+        """
+        self.estado.clear()
+        self.estado.update(welcome.get("estado", {}))
+        self.hunts.clear()
+        self.hunts.extend(welcome.get("hunts", []))
+        self.itens_nossos = {int(i["id"]): i for i in welcome.get("itensNossos", [])
+                             if isinstance(i, dict) and "id" in i}
+        self.outland_tiers = normalize_tiers(welcome.get("outlandTiers"))
+        self.boss_catalog = [b for b in (welcome.get("bossesCatalogo") or []) if isinstance(b, dict)]
+        self.boss_playable = [b for b in (welcome.get("bossesJogaveis") or []) if isinstance(b, dict)]
+        log.info("[%s] bosses: %d no catálogo, %d com arena", self.acc.name, len(self.boss_catalog), len(self.boss_playable))
+        m = welcome.get("mercado")  # catálogo da vitrine + limites (preço mínimo, espera de compra)
+        self.mercado_cfg = m if isinstance(m, dict) else {}
+        self.note_lives_links(welcome)
 
     def _alert_state(self, state: State, reason: str) -> None:
         """Avisa no Discord a queda (1x por queda) e a volta, com o tempo fora.
@@ -451,20 +492,7 @@ class AccountConnection:
                 self._set(State.AUTHENTICATING, "hello enviado")
                 await ws.send(self._hello())
                 welcome = await self._wait_welcome(ws)
-                # in-place: self.estado/self.hunts são os mesmos objetos que o
-                # HuntManager já referencia (passados por self.hunt no __init__).
-                self.estado.clear()
-                self.estado.update(welcome.get("estado", {}))
-                self.hunts.clear()
-                self.hunts.extend(welcome.get("hunts", []))
-                self.itens_nossos = {int(i["id"]): i for i in welcome.get("itensNossos", [])
-                                     if isinstance(i, dict) and "id" in i}
-                self.outland_tiers = normalize_tiers(welcome.get("outlandTiers"))
-                self.boss_catalog = [b for b in (welcome.get("bossesCatalogo") or []) if isinstance(b, dict)]
-                self.boss_playable = [b for b in (welcome.get("bossesJogaveis") or []) if isinstance(b, dict)]
-                log.info("[%s] bosses: %d no catálogo, %d com arena", self.acc.name, len(self.boss_catalog), len(self.boss_playable))
-                m = welcome.get("mercado")  # catálogo da vitrine + limites (preço mínimo, espera de compra)
-                self.mercado_cfg = m if isinstance(m, dict) else {}
+                self._apply_welcome(welcome)
                 _dump_welcome(self.acc.index, welcome)
                 if self.session_started is None:
                     self.session_started = time.time()

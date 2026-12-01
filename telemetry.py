@@ -223,6 +223,9 @@ def account_snapshot(c: "AccountConnection") -> dict:
         "xp": {"atual": est.get("xp"), "nivel": est.get("xpNivel"), "proximo": est.get("xpProximo")},
         "hunt": {"slug": s.slug, "kills": s.kills, "minutes": round(s.elapsed_h * 60, 1)} if s else None,
         "vip": (est.get("loja") or {}).get("vipAte", 0) > (est.get("servidorAgora") or 0),
+        # vínculo Twitch/Kick do jogo (welcome.estado.twitch/kick), verbatim; null até o 1º welcome
+        "twitch": c.lives_links["twitch"],
+        "kick": c.lives_links["kick"],
         "huntName": s.nome if s else None,
         "map": _map_info(c, slug),
         "pass": passe_publico(est.get("passe")),
