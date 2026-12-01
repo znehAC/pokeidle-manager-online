@@ -362,9 +362,10 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
         """Compra UM produto da loja em diamante (`loja.comprar`, o mesmo frame do cliente).
 
         Falha fechado e em voz alta: allow-list fechada, teto obrigatório (`max_diamonds`),
-        saldo conferido no `estado` do jogo, e NENHUM retry — uma chamada, um frame. A
-        confirmação exige a evidência do produto (`vipAte` avançando, `atrasados` ativo) e a
-        cobrança exata (dentro do teto, sem saldo negativo); sem ela a resposta é 504
+        saldo conferido no `estado` do jogo, e NENHUM retry — uma chamada, um frame. Uma conta
+        executa UMA compra por vez: outra chave com compra em voo recebe 409 `compra_em_curso`
+        sem frame. A confirmação exige a evidência do produto (`vipAte` avançando, `atrasados`
+        ativo) e a cobrança exata (dentro do teto, sem saldo negativo); sem ela a resposta é 504
         `compra_nao_confirmada` com desfecho `unknown` (saldo não medido vem `null`, nunca 0),
         e cobrança divergente é 502 `cobranca_divergente`. Quem chamou lê o saldo antes de decidir.
         """
@@ -487,4 +488,6 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
             }, status_code=504)
 
         # Gasta diamante: exige X-Idempotency-Key; o replay devolve a resposta gravada, sem novo frame.
-        return await idempotency.execute(request, store, acc_id, _run, required=True)
+        # `single_flight`: uma compra por conta por vez — outra chave com compra em voo → 409.
+        return await idempotency.execute(request, store, acc_id, _run, required=True,
+                                         single_flight=True)

@@ -13,6 +13,11 @@ Regras (P2):
 - execução interrompida (crash entre efeito e gravação) fica `inflight`: depois de
   `INFLIGHT_TTL_S` a mesma chave recebe 409 `command_outcome_unknown` e o efeito NUNCA é
   reenviado — quem chama verifica o estado e usa uma chave nova.
+- `single_flight=True` (rotas de dinheiro): além do escopo `(conta, chave)`, uma conta só
+  executa UM comando por vez. Outra chave na MESMA conta enquanto há execução em voo recebe
+  409 `compra_em_curso` (com o ref `sha12` da chave em voo, nunca o valor) e NENHUM efeito é
+  enviado. O lock cobre do efeito até o desfecho gravado e é liberado em 200, 4xx, 5xx e
+  exceção — a conta nunca fica travada. Replay da mesma chave segue devolvendo o gravado.
 """
 from __future__ import annotations
 
@@ -32,6 +37,15 @@ HEADER = "X-Idempotency-Key"
 REPLAY_HEADER = "X-Idempotent-Replay"
 KEY_MIN_CHARS, KEY_MAX_CHARS = 8, 200
 INFLIGHT_TTL_S = 120.0
+
+# Conta → ref `sha12` da chave em voo (só rotas com `single_flight=True`). Dict de módulo,
+# mexido sem `await` entre a reserva e o registro, então o event loop serializa sozinho:
+# duas requisições na mesma conta nunca passam as duas pela checagem.
+_INFLIGHT_BY_ACCOUNT: dict[int, str] = {}
+
+def _key_ref(key: str) -> str:
+    """Ref opaca da chave (sha256 truncado) — é o que pode aparecer numa resposta."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
 def account_from_query(account: str | None) -> int:
@@ -85,13 +99,15 @@ def _replay(row: dict) -> Response:
 
 
 async def execute(request, store, account_id: int, run: Callable[[], Awaitable[Any]], *,
-                  required: bool = True) -> Any:
+                  required: bool = True, single_flight: bool = False) -> Any:
     """Executa `run()` uma vez por (conta, chave) e grava o desfecho.
 
     `required=True`: sem header → 400 `missing_idempotency_key` (rotas de dinheiro/irreversível).
     `required=False`: sem header → comportamento de hoje, sem reserva (rotas de jogo opcionais).
     Sem Store (app sem banco) rota obrigatória NÃO executa (fail-closed, 503): sem reserva não há
     como impedir efeito duplicado; rota opcional segue como antes.
+    `single_flight=True`: uma execução por conta por vez (rotas de dinheiro). Outra chave na
+    mesma conta durante a execução → 409 `compra_em_curso`, sem rodar o efeito.
     """
     if store is None:
         if required:
@@ -126,11 +142,32 @@ async def execute(request, store, account_id: int, run: Callable[[], Awaitable[A
         return _error(409, "command_in_flight", "Este comando já está sendo executado.")
     if outcome == "done":
         return _replay(row)
+    if single_flight:
+        # Execução na mesma conta com OUTRA chave já está em voo: recusa sem efeito nenhum.
+        busy = _INFLIGHT_BY_ACCOUNT.get(account_id)
+        if busy is not None:
+            result = JSONResponse({
+                "error": "Já existe uma compra em curso nesta conta; nenhum efeito foi enviado.",
+                "code": "compra_em_curso",
+                "key_ref": busy,
+                "acao": "aguarde o desfecho da compra em curso e então use uma chave nova",
+            }, status_code=409)
+            status, media, text = _normalize(result)
+            store.finish_command(account_id, key, status, text, media)
+            return result
+        # Reserva a conta sem `await` entre o `claim_command` acima e este ponto: o event loop
+        # não intercala, então duas requisições não passam as duas pela checagem.
+        _INFLIGHT_BY_ACCOUNT[account_id] = _key_ref(key)
     try:
-        result = await run()
-    except Exception:
-        log.exception("comando (conta %s, chave %s) falhou depois da reserva", account_id, key)
-        result = _error(500, "internal_error", "Erro interno ao executar o comando.")
-    status, media, text = _normalize(result)
-    store.finish_command(account_id, key, status, text, media)
-    return result
+        try:
+            result = await run()
+        except Exception:
+            log.exception("comando (conta %s, chave %s) falhou depois da reserva", account_id, key)
+            result = _error(500, "internal_error", "Erro interno ao executar o comando.")
+        status, media, text = _normalize(result)
+        store.finish_command(account_id, key, status, text, media)
+        return result
+    finally:
+        if single_flight:
+            # Libera sempre: 200, 4xx, 5xx e exceção (a conta nunca fica travada).
+            _INFLIGHT_BY_ACCOUNT.pop(account_id, None)

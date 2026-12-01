@@ -75,7 +75,7 @@ def env(store, tmp_path, monkeypatch):
         {"id": "pacote_shiny_hunter_30d", "nome": "Pacote Shiny Hunter (30d)", "preco": 2000},
     ]
     app = create_app(mgr.connections, Auth(store, exposed=False, env_token=APIKEY), manager=mgr, store=store)
-    return types.SimpleNamespace(client=TestClient(app), mgr=mgr, acc1=acc1, conn=conn, store=store)
+    return types.SimpleNamespace(client=TestClient(app), app=app, mgr=mgr, acc1=acc1, conn=conn, store=store)
 
 
 def bind(env, efeito):
@@ -334,3 +334,130 @@ def test_preco_visto_acima_do_catalogo_e_limitado(env):
     assert r.status_code == 200, r.text
     assert ws.sent == [{"t": "loja.comprar", "id": "atrasados", "precoVisto": 1000}]
     assert r.json()["preco"] == 1000 and r.json()["spent"] == 1000
+
+
+# ---------------------------------------------------------------- P2.6: uma compra por conta
+def _post_concurrent(env, pedidos):
+    """Manda os POSTs no MESMO event loop (httpx.ASGITransport): as requisições intercalam."""
+    import asyncio
+
+    import httpx
+
+    async def go():
+        transport = httpx.ASGITransport(app=env.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await asyncio.gather(*(client.post(p, headers=h, json=b) for p, h, b in pedidos))
+
+    return asyncio.run(go())
+
+
+def test_segundo_post_na_mesma_conta_em_voo_vira_409_sem_frame(env):
+    """Duas chaves novas na MESMA conta: 1 frame, 1 cobrança; a segunda leva 409 `compra_em_curso`."""
+    ws = bind(env, _vip)
+    pedido = {"id": "vip30", "max_diamonds": 1010}
+    rs = _post_concurrent(env, [
+        ("/api/accounts/1/loja/comprar", hk(30), pedido),
+        ("/api/accounts/1/loja/comprar", hk(31), pedido),
+    ])
+    assert sorted(r.status_code for r in rs) == [200, 409], [r.text for r in rs]
+    assert len(ws.sent) == 1                                      # 1 frame, 1 cobrança
+    assert env.conn.estado["diamonds"] == 1000                    # cobrou 10 uma vez só
+    ok, rec = rs[0], rs[1]
+    if ok.status_code == 409:
+        ok, rec = rec, ok
+    assert ok.json()["confirmed"] is True and ok.json()["spent"] == 10
+    corpo = rec.json()
+    assert corpo["code"] == "compra_em_curso"
+    assert len(corpo["key_ref"]) == 12                            # ref sha12 da chave em voo
+    assert hk(30)["X-Idempotency-Key"] not in rec.text            # nunca o valor da chave
+    assert hk(31)["X-Idempotency-Key"] not in rec.text
+
+    # Replay da chave recusada devolve o 409 gravado, sem frame novo.
+    antes = len(ws.sent)
+    chave_recusada = hk(30) if rs[0].status_code == 409 else hk(31)
+    replay = env.client.post("/api/accounts/1/loja/comprar", headers=chave_recusada, json=pedido)
+    assert replay.status_code == 409 and replay.json()["code"] == "compra_em_curso"
+    assert replay.headers.get("X-Idempotent-Replay") == "true"
+    assert len(ws.sent) == antes
+
+
+def test_lock_liberado_depois_de_504_compra_nova_passa(env):
+    """Depois de um 504 a conta não fica travada: chave nova executa e manda o frame dela."""
+    ws = bind(env, lambda conn: None)                             # estado nunca muda → 504
+    pedido = {"id": "vip30", "max_diamonds": 1010}
+    a = env.client.post("/api/accounts/1/loja/comprar", headers=hk(32), json=pedido)
+    assert a.status_code == 504, a.text
+    ws.efeito = _vip
+    b = env.client.post("/api/accounts/1/loja/comprar", headers=hk(33), json=pedido)
+    assert b.status_code == 200, b.text
+    assert b.json()["confirmed"] is True and b.json()["spent"] == 10
+    assert len(ws.sent) == 2                                      # um frame por compra
+
+
+def test_lock_liberado_depois_de_502_compra_nova_passa(env):
+    """Depois de um 502 (cobrança divergente) também libera: a próxima chave executa."""
+    env.conn.estado["diamonds"] = 6000
+    ws = bind(env, lambda conn: _cobra(conn, 1500))               # diverge do preço declarado
+    pedido = {"id": "vip30", "max_diamonds": 1010}
+    a = env.client.post("/api/accounts/1/loja/comprar", headers=hk(34), json=pedido)
+    assert a.status_code == 502, a.text
+    ws.efeito = _vip
+    b = env.client.post("/api/accounts/1/loja/comprar", headers=hk(35), json=pedido)
+    assert b.status_code == 200, b.text
+    assert b.json()["confirmed"] is True and b.json()["spent"] == 10
+    assert len(ws.sent) == 2
+
+
+def test_lock_liberado_quando_o_envio_estoura(env):
+    """Exceção depois da reserva (WS caiu) vira 500 gravado e a conta é liberada."""
+    def boom(conn):
+        raise RuntimeError("ws caiu")
+
+    ws = bind(env, boom)
+    pedido = {"id": "vip30", "max_diamonds": 1010}
+    a = env.client.post("/api/accounts/1/loja/comprar", headers=hk(36), json=pedido)
+    assert a.status_code == 500 and a.json()["code"] == "internal_error"
+    ws.efeito = _vip
+    b = env.client.post("/api/accounts/1/loja/comprar", headers=hk(37), json=pedido)
+    assert b.status_code == 200, b.text
+    assert b.json()["confirmed"] is True
+    assert len(ws.sent) == 2
+
+
+def test_lock_e_por_conta_duas_contas_correm_juntas(env):
+    """O lock é por conta: compras simultâneas em contas diferentes passam as duas."""
+    acc2 = env.mgr.add({"nick": "Misty", "token": "tok_" + "x" * 30, "device_id": "dev-87654321"})
+    conn2 = env.mgr.get(acc2)
+    conn2.state = State.ONLINE
+    conn2.estado.update({"level": 50, "diamonds": 1010, "huntSlug": "shellder",
+                         "loja": {"vipAte": 0, "atrasados": None}})
+    conn2.loja_produtos = [{"id": "vip30", "nome": "30 Dias de VIP", "preco": 10}]
+    ws1 = bind(env, _vip)
+    ws2 = PushWS(conn2, _vip)
+    conn2.hunt._ws = ws2
+
+    pedido = {"id": "vip30", "max_diamonds": 1010}
+    rs = _post_concurrent(env, [
+        ("/api/accounts/1/loja/comprar", hk(38), pedido),
+        (f"/api/accounts/{acc2}/loja/comprar", hk(39), pedido),
+    ])
+    assert [r.status_code for r in rs] == [200, 200], [r.text for r in rs]
+    assert len(ws1.sent) == 1 and len(ws2.sent) == 1
+    assert env.conn.estado["diamonds"] == 1000 and conn2.estado["diamonds"] == 1000
+
+
+def test_saldo_que_so_aparece_em_eu_depois_do_produto_certifica(env):
+    """Pin do fallback `eu.diamonds` no poll: saldo no topo some, mas `eu` mede e certifica."""
+    def efeito(conn):
+        d = conn.estado.pop("diamonds", None)
+        conn.estado.setdefault("eu", {})["diamonds"] = d - 10
+        conn.estado.setdefault("loja", {})["vipAte"] = int(time.time() * 1000) + 30 * 86400_000
+
+    ws = bind(env, efeito)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(40),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["confirmed"] is True and body["spent"] == 10
+    assert body["diamonds_after"] == 1000                        # medido em `eu`, não 504
+    assert len(ws.sent) == 1
