@@ -13,6 +13,8 @@ import asyncio
 import enum
 import json
 import logging
+import os
+import re
 import ssl
 import time
 from dataclasses import replace
@@ -98,6 +100,80 @@ def friendly_reason(e: BaseException) -> str:
     if isinstance(e, (OSError, aiohttp.ClientError)):
         return "Sem conexão com o jogo (rede instável ou servidor fora do ar)."
     return "Erro inesperado na conexão; reconectando."
+
+
+def _dump_welcome(acc_index: int, welcome: dict) -> None:
+    """Dump de diagnóstico do welcome (loja/preços/multiplicadores).
+
+    Hook permanente, **default OFF**: só grava com POKEIDLE_WELCOME_DUMP_DIR
+    apontando para um diretório existente. Filtra o payload: NUNCA copia
+    token/credencial nem o `estado` inteiro. Arquivo 0600, escrita atômica.
+    Se o dump falhar, a conta segue (diagnóstico nunca derruba sessão).
+    """
+    out_dir = os.getenv("POKEIDLE_WELCOME_DUMP_DIR")
+    if not out_dir:
+        return
+    try:
+        est = welcome.get("estado") or {}
+        eu = est.get("eu") or {}
+        loja = est.get("loja") or {}
+        interessantes = {}
+        for k in sorted(welcome):
+            if re.search(r"loja|boost|diamant|compra|vip|evento|xpShare|refino|mega|safari|oferenda|guild|passe", k, re.I):
+                v = welcome[k]
+                interessantes[k] = v if not isinstance(v, (list, dict)) or len(v) <= 200 else {"_tipo": type(v).__name__, "_len": len(v)}
+        dados = {
+            "acc": acc_index,
+            "ts": time.time(),
+            "welcome_keys": sorted(welcome.keys()),
+            "estado_keys": sorted(est.keys()),
+            "lojaProdutos": welcome.get("lojaProdutos", est.get("lojaProdutos")),
+            "itensCompraveis": welcome.get("itensCompraveis", est.get("itensCompraveis")),
+            "xpShareHeld": welcome.get("xpShareHeld", est.get("xpShareHeld")),
+            "refino": welcome.get("refino", est.get("refino")),
+            "mega": welcome.get("mega", est.get("mega")),
+            "safariPool": welcome.get("safariPool", est.get("safariPool")),
+            "tiposBoost": welcome.get("tiposBoost", est.get("tiposBoost")),
+            # No welcome os campos de conta vivem no TOPO do `estado`, não em `estado.eu`.
+            "evento": est.get("evento", eu.get("evento")),
+            "twitch": est.get("twitch", eu.get("twitch")),
+            "kick": est.get("kick", eu.get("kick")),
+            "bonusXp": est.get("bonusXp"),
+            "automation": est.get("automation"),
+            "bicicleta": est.get("bicicleta"),
+            "ginasios": est.get("ginasios"),
+            "ginasiosPodio": est.get("ginasiosPodio"),
+            "guild": est.get("guild"),
+            "guildBonusPct": est.get("guildBonusPct"),
+            "casa": est.get("casa"),
+            "xpShare": est.get("xpShare"),
+            "centro": est.get("centro"),
+            "noCentro": est.get("noCentro"),
+            "passe": est.get("passe"),
+            "safari": est.get("safari"),
+            "chocadeira": est.get("chocadeira"),
+            "topCatch": est.get("topCatch"),
+            "loja_boosts": loja.get("boosts"),
+            "loja_boostsPausados": loja.get("boostsPausados"),
+            "loja_chaves": sorted(loja.keys()),
+            "vipAte": loja.get("vipAte"),
+            "vip": loja.get("vip"),
+            "diamonds": est.get("diamonds", eu.get("diamonds")),
+            "gems": est.get("orbs"),
+            "gold": est.get("gold"),
+            "level": est.get("level"),
+            "eu_chaves": sorted(eu.keys()),
+            "outros_top_level": interessantes,
+        }
+        path = os.path.join(out_dir, f"welcome-acc{acc_index}.json")
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(dados, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        log.info("[acc%d] welcome dump -> %s", acc_index, path)
+    except Exception:                      # diagnóstico nunca derruba a conta
+        log.exception("[acc%d] falha no dump do welcome", acc_index)
 
 
 def build_hello(acc: AccountConfig) -> str:
@@ -389,6 +465,7 @@ class AccountConnection:
                 log.info("[%s] bosses: %d no catálogo, %d com arena", self.acc.name, len(self.boss_catalog), len(self.boss_playable))
                 m = welcome.get("mercado")  # catálogo da vitrine + limites (preço mínimo, espera de compra)
                 self.mercado_cfg = m if isinstance(m, dict) else {}
+                _dump_welcome(self.acc.index, welcome)
                 if self.session_started is None:
                     self.session_started = time.time()
                     self._save_session()
