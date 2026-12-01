@@ -27,6 +27,7 @@ from python_socks.async_.asyncio import Proxy  # v1: connect() devolve um socket
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+import catalogo
 import config
 from balls import BallManager
 from config import AccountConfig, Settings
@@ -174,6 +175,34 @@ def _dump_welcome(acc_index: int, welcome: dict) -> None:
         log.info("[acc%d] welcome dump -> %s", acc_index, path)
     except Exception:                      # diagnóstico nunca derruba a conta
         log.exception("[acc%d] falha no dump do welcome", acc_index)
+
+
+_capture_tasks: set = set()
+
+
+async def _capture_em_background(account: str, welcome: dict) -> None:
+    """Roda a captura do catálogo fora do caminho da sessão; erro morre aqui."""
+    try:
+        await catalogo.capture_daily(account, welcome)
+    except Exception:                      # rede/DB/JSON: a conta segue
+        log.exception("[%s] catálogo: falha na captura em background", account)
+
+
+def _schedule_capture(account: str, welcome: dict):
+    """Agenda a captura diária do catálogo (F7a) sem bloquear a sessão.
+
+    Best-effort: a task roda `_capture_em_background`, que engole qualquer
+    exceção, então a sessão nunca cai por causa da captura. Devolve a task
+    (ou None se não houver loop) para os testes poderem aguardá-la.
+    """
+    try:
+        task = asyncio.get_running_loop().create_task(_capture_em_background(account, welcome))
+        _capture_tasks.add(task)
+        task.add_done_callback(_capture_tasks.discard)
+        return task
+    except Exception:                      # sem loop: não agenda, sessão segue
+        log.exception("[%s] catálogo: não foi possível agendar a captura", account)
+        return None
 
 
 def build_hello(acc: AccountConfig) -> str:
@@ -494,6 +523,7 @@ class AccountConnection:
                 welcome = await self._wait_welcome(ws)
                 self._apply_welcome(welcome)
                 _dump_welcome(self.acc.index, welcome)
+                _schedule_capture(self.acc.name, welcome)   # F7a: catálogo cru do dia
                 if self.session_started is None:
                     self.session_started = time.time()
                     self._save_session()
