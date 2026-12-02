@@ -398,7 +398,7 @@ class AccountConnection:
         }
 
     # ------------------------------------------------------------------ lives
-    _OFICIAIS_CAMPOS = ("nome", "login", "aoVivo", "ativo")
+    _OFICIAIS_CAMPOS = ("nome", "login", "slug", "aoVivo", "ativo")
 
     def _reset_lives_frames(self) -> None:
         """Zera o que chegou no socket: um welcome novo é a verdade do jogo."""
