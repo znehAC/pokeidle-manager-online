@@ -28,7 +28,9 @@ log = logging.getLogger("lives_capture")
 ENV = "POKEIDLE_LIVES_DUMP"
 FILE_NAME = "lives_frames.ndjson"
 MAX_BYTES = 5 * 1024 * 1024
-TYPES = frozenset({"twitchBonus", "kickBonus", "twitchRecusa", "kickRecusa"})
+BONUS = frozenset({"twitchBonus", "kickBonus"})
+RECUSA = frozenset({"twitchRecusa", "kickRecusa"})
+TYPES = BONUS | RECUSA
 
 _anunciado = False
 _falha_logada = False

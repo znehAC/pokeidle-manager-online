@@ -311,6 +311,10 @@ class AccountConnection:
         # vínculo Twitch/Kick do jogo (welcome.estado.twitch/kick): flag de servidor
         # que só vem no welcome e não é persistida; cacheado verbatim p/ o account_snapshot.
         self.lives_links: dict = {"twitch": None, "kick": None}
+        # Fatia B: o resultado do resgate chega no socket (`*Bonus`/`*Recusa`) e o
+        # `estado.eu.*` do welcome só se atualiza na próxima conexão. O que chega
+        # no socket fica aqui e é fundido no `lives_public`.
+        self._reset_lives_frames()
         self.hunts: list = []
         # welcome.lojaProdutos (topo do welcome, fora do `estado`): preços dos produtos de diamante.
         self.loja_produtos: list = []
@@ -393,6 +397,90 @@ class AccountConnection:
             "kick": est.get("kick", eu.get("kick")),
         }
 
+    # ------------------------------------------------------------------ lives
+    _OFICIAIS_CAMPOS = ("nome", "login", "aoVivo", "ativo")
+
+    def _reset_lives_frames(self) -> None:
+        """Zera o que chegou no socket: um welcome novo é a verdade do jogo."""
+        self.lives_bonus: dict[str, dict] = {"twitch": {}, "kick": {}}
+        self.lives_bonus_canal: dict[str, dict] = {"twitch": {}, "kick": {}}
+        self.lives_recusa: dict[str, dict | None] = {"twitch": None, "kick": None}
+
+    @staticmethod
+    def _lives_platform(frame_type: str) -> str:
+        return "twitch" if str(frame_type).startswith("twitch") else "kick"
+
+    def _on_lives_frame(self, msg: dict) -> None:
+        """Handler dos 4 frames de lives (Fatia B), independente da captura (Fatia A).
+
+        `twitchBonus`/`kickBonus` = `{tipo, canal, ate}` (tipo ∈ xp/captura/shiny);
+        `twitchRecusa`/`kickRecusa` = `{motivo, canal}`. O bônus não espera o
+        próximo welcome: entra no cache que o `lives_public` publica no snapshot,
+        e é dele que o classificador do plano de controle tira o evento tipado.
+        Frame malformado é ignorado em silêncio (o jogo muda de shape sem avisar).
+        """
+        t = msg.get("t")
+        plat = self._lives_platform(t)
+        if t in lives_capture.BONUS:
+            tipo = msg.get("tipo")
+            if not isinstance(tipo, str) or not tipo:
+                return
+            ate = msg.get("ate")
+            if isinstance(ate, (int, float)) and not isinstance(ate, bool):
+                self.lives_bonus[plat][tipo] = int(ate)
+            canal = msg.get("canal")
+            if isinstance(canal, str) and canal:
+                self.lives_bonus_canal[plat][tipo] = canal
+            return
+        motivo = msg.get("motivo")
+        canal = msg.get("canal")
+        if not isinstance(motivo, str) and not isinstance(canal, str):
+            return
+        self.lives_recusa[plat] = {
+            "motivo": motivo if isinstance(motivo, str) else None,
+            "canal": canal if isinstance(canal, str) else None,
+        }
+
+    def lives_public(self, platform: str) -> dict | None:
+        """`eu.twitch`/`eu.kick` do jogo + o que o socket trouxe, para o snapshot.
+
+        O estado vivo (`estado.eu.*`) tem `pct`/`minutos`/`recompensas`, que o
+        campo do topo do welcome não carrega; o topo vence nos campos que ele
+        trouxer (vínculo). `oficiais` sai sem `espectadores` (o placar muda a
+        cada reconnect, ~10 KB por conta, e o Diário não precisa dele); `bonus`
+        (sobreposto pelo frame), `bonusCanal` e `recusa` vêm do handler. Sem
+        nada em lugar nenhum devolve `None` (conta ainda sem welcome).
+        """
+        eu = self.estado.get("eu") or {}
+        vivo = eu.get(platform)
+        link = self.lives_links.get(platform)
+        dados: dict = {}
+        if isinstance(vivo, dict):
+            dados.update(vivo)
+        if isinstance(link, dict):
+            for k, v in link.items():
+                if v is not None or k not in dados:
+                    dados[k] = v
+        oficiais = dados.get("oficiais")
+        if isinstance(oficiais, list):
+            dados["oficiais"] = [
+                {k: o[k] for k in self._OFICIAIS_CAMPOS if k in o}
+                for o in oficiais if isinstance(o, dict)
+            ]
+        bonus_jogo = dados.get("bonus")
+        bonus = dict(bonus_jogo) if isinstance(bonus_jogo, dict) else {}
+        bonus.update(self.lives_bonus.get(platform) or {})
+        if bonus or isinstance(bonus_jogo, dict):
+            dados["bonus"] = bonus
+        canais = self.lives_bonus_canal.get(platform) or {}
+        if canais:
+            dados["bonusCanal"] = dict(canais)
+        recusa = self.lives_recusa.get(platform)
+        if recusa:
+            dados["recusa"] = dict(recusa)
+        return dados or None
+
+
     def _apply_welcome(self, welcome: dict) -> None:
         """Aplica o welcome na conta: estado/hunts/catálogos + vínculo Twitch/Kick.
 
@@ -418,6 +506,7 @@ class AccountConnection:
         log.info("[%s] bosses: %d no catálogo, %d com arena", self.acc.name, len(self.boss_catalog), len(self.boss_playable))
         m = welcome.get("mercado")  # catálogo da vitrine + limites (preço mínimo, espera de compra)
         self.mercado_cfg = m if isinstance(m, dict) else {}
+        self._reset_lives_frames()
         self.note_lives_links(welcome)
 
     def _alert_state(self, state: State, reason: str) -> None:
@@ -606,8 +695,10 @@ class AccountConnection:
                 self._check_erro(msg)
                 if msg.get("t") in lives_capture.TYPES:
                     # Fatia A: só mede o shape real do bônus/recusa (default OFF).
-                    # Sem handler e sem re-emit: o frame segue o fluxo normal abaixo.
                     lives_capture.record(self.acc.name, msg)
+                    # Fatia B: o resultado do resgate vira estado (snapshot) e,
+                    # no plano de controle, evento tipado no Diário.
+                    self._on_lives_frame(msg)
                 if msg.get("t") == "sessao.renovada" and msg.get("token"):
                     # O jogo renova o token da sessão; sem guardar o novo, o antigo vence.
                     self.acc = replace(self.acc, token=str(msg["token"]))

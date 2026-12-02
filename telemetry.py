@@ -191,6 +191,21 @@ def _map_info(c: "AccountConnection", slug: str | None) -> dict | None:
     return info
 
 
+def _loja_public(est: dict) -> dict | None:
+    """`estado.loja.boosts`/`vipAte` para o Brief: sem isso ele fica cego no custo
+    dos multiplicadores de XP (só `vip` saía). `None` quando o welcome não trouxe loja."""
+    loja = est.get("loja")
+    if not isinstance(loja, dict):
+        return None
+    boosts = loja.get("boosts")
+    pausados = loja.get("boostsPausados")
+    return {
+        "boosts": boosts if isinstance(boosts, dict) else {},
+        "boostsPausados": pausados if isinstance(pausados, dict) else {},
+        "vipAte": loja.get("vipAte") or 0,
+    }
+
+
 def account_snapshot(c: "AccountConnection") -> dict:
     from inventory import POTION_NAMES  # evita ciclo em import-time
 
@@ -201,7 +216,7 @@ def account_snapshot(c: "AccountConnection") -> dict:
     summary = inv.pokemon_summary()
     slug = s.slug if s else est.get("huntSlug")
     outland = hunt_is_outland(c.hunts, slug)
-    return {
+    snap = {
         "id": f"acc{c.acc.index}",
         "nick": c.acc.nick,
         "level": est.get("level") or 0,
@@ -223,9 +238,11 @@ def account_snapshot(c: "AccountConnection") -> dict:
         "xp": {"atual": est.get("xp"), "nivel": est.get("xpNivel"), "proximo": est.get("xpProximo")},
         "hunt": {"slug": s.slug, "kills": s.kills, "minutes": round(s.elapsed_h * 60, 1)} if s else None,
         "vip": (est.get("loja") or {}).get("vipAte", 0) > (est.get("servidorAgora") or 0),
-        # vínculo Twitch/Kick do jogo (welcome.estado.twitch/kick), verbatim; null até o 1º welcome
-        "twitch": c.lives_links["twitch"],
-        "kick": c.lives_links["kick"],
+        # Twitch/Kick: `eu.twitch`/`eu.kick` do jogo (vinculado, login, pct,
+        # minutos, recompensas[{tipo,custo}], bonus{tipo:epoch_ms}) + o que chegou
+        # no socket (`recusa`, bônus em tempo real); `oficiais` vai sem espectadores.
+        "twitch": c.lives_public("twitch"),
+        "kick": c.lives_public("kick"),
         "huntName": s.nome if s else None,
         "map": _map_info(c, slug),
         "pass": passe_publico(est.get("passe")),
@@ -256,6 +273,10 @@ def account_snapshot(c: "AccountConnection") -> dict:
             "pokedexSpecies": inv.pokedex_species_count(),
         },
     }
+    loja = _loja_public(est)
+    if loja is not None:
+        snap["loja"] = loja
+    return snap
 
 
 def build_snapshot(conns: "list[AccountConnection]") -> dict:
