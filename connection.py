@@ -104,6 +104,16 @@ def friendly_reason(e: BaseException) -> str:
     return "Erro inesperado na conexão; reconectando."
 
 
+def _bonus_ativo(ate: object) -> bool:
+    """`ate>0` é bônus com epoch; `0`/negativo é ausência (nunca bônus).
+
+    O jogo publica `{xp:0,captura:0,shiny:0}` quando não há bônus, e o tipo
+    zerado quando um bônus real expira. `bool` é subclasse de `int`: fica fora.
+    """
+    return (isinstance(ate, (int, float)) and not isinstance(ate, bool)
+            and ate > 0)
+
+
 def _dump_welcome(acc_index: int, welcome: dict) -> None:
     """Dump de diagnóstico do welcome (loja/preços/multiplicadores).
 
@@ -401,10 +411,24 @@ class AccountConnection:
     _OFICIAIS_CAMPOS = ("nome", "login", "slug", "aoVivo", "ativo")
 
     def _reset_lives_frames(self) -> None:
-        """Zera o que chegou no socket: um welcome novo é a verdade do jogo."""
+        """Zera o que chegou no socket: um welcome novo é a verdade do jogo.
+
+        O bônus do próprio welcome (`estado.eu.<plat>.bonus`) entra como base do
+        cache: assim um frame atrasado com `ate` menor não regride o que o
+        welcome acabou de publicar. Só `ate>0` é semente; 0/negativo é ausência.
+        """
         self.lives_bonus: dict[str, dict] = {"twitch": {}, "kick": {}}
         self.lives_bonus_canal: dict[str, dict] = {"twitch": {}, "kick": {}}
         self.lives_recusa: dict[str, dict | None] = {"twitch": None, "kick": None}
+        eu = self.estado.get("eu")
+        eu = eu if isinstance(eu, dict) else {}
+        for plat in ("twitch", "kick"):
+            vivo = eu.get(plat)
+            bonus = vivo.get("bonus") if isinstance(vivo, dict) else None
+            if isinstance(bonus, dict):
+                self.lives_bonus[plat].update(
+                    {tipo: int(ate) for tipo, ate in bonus.items()
+                     if _bonus_ativo(ate)})
 
     @staticmethod
     def _lives_platform(frame_type: str) -> str:
@@ -426,8 +450,14 @@ class AccountConnection:
             if not isinstance(tipo, str) or not tipo:
                 return
             ate = msg.get("ate")
-            if isinstance(ate, (int, float)) and not isinstance(ate, bool):
-                self.lives_bonus[plat][tipo] = int(ate)
+            if not _bonus_ativo(ate):
+                return  # `ate<=0` é ausência: não armazena, não publica
+            atual = self.lives_bonus[plat].get(tipo)
+            # `ate` é epoch absoluto: frame fora de ordem não regride o bônus
+            # mais novo já conhecido (inclusive o semeado pelo welcome).
+            if atual is not None and int(ate) <= atual:
+                return
+            self.lives_bonus[plat][tipo] = int(ate)
             canal = msg.get("canal")
             if isinstance(canal, str) and canal:
                 self.lives_bonus_canal[plat][tipo] = canal
@@ -468,10 +498,18 @@ class AccountConnection:
                 for o in oficiais if isinstance(o, dict)
             ]
         bonus_jogo = dados.get("bonus")
-        bonus = dict(bonus_jogo) if isinstance(bonus_jogo, dict) else {}
+        bonus: dict = {}
+        if isinstance(bonus_jogo, dict):
+            # O `bonus` do welcome também passa pelo filtro: `ate<=0` ali é
+            # ausência e não pode virar "bônus em epoch 0" no snapshot.
+            bonus.update({tipo: ate for tipo, ate in bonus_jogo.items()
+                          if not (isinstance(ate, (int, float))
+                                  and not isinstance(ate, bool) and ate <= 0)})
         bonus.update(self.lives_bonus.get(platform) or {})
-        if bonus or isinstance(bonus_jogo, dict):
+        if bonus:
             dados["bonus"] = bonus
+        else:
+            dados.pop("bonus", None)
         canais = self.lives_bonus_canal.get(platform) or {}
         if canais:
             dados["bonusCanal"] = dict(canais)

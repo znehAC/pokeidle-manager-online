@@ -144,8 +144,69 @@ def test_a_new_welcome_resets_what_came_from_the_socket():
           {"t": "twitchRecusa", "motivo": "proprioCanal", "canal": "zneh_1"})
     conn._apply_welcome(_welcome(eu={"twitch": {**EU_TWITCH, "bonus": {}}}))
     tw = account_snapshot(conn)["twitch"]
-    assert tw["bonus"] == {}
+    assert "bonus" not in tw, "bonus vazio é ausência: chave omitida"
     assert "recusa" not in tw and "bonusCanal" not in tw
+
+
+def test_bonus_ate_zero_no_welcome_e_ausencia_no_snapshot():
+    """SHOULD-FIX (a): o shape real `{xp:0,captura:0,shiny:0}` não é bônus."""
+    conn = _conn(_welcome(eu={"twitch": {
+        **EU_TWITCH, "bonus": {"xp": 0, "captura": 0, "shiny": -5}}}))
+    tw = account_snapshot(conn)["twitch"]
+    assert "bonus" not in tw, "epoch 0/negativo não pode virar bônus publicado"
+    assert "bonusCanal" not in tw
+
+
+def test_bonus_frame_ate_nao_positivo_nao_e_armazenado_nem_publicado():
+    """SHOULD-FIX (a): frame 0/negativo é ausência, não bônus."""
+    conn = _conn(_welcome(eu={"twitch": {**EU_TWITCH, "bonus": {}}}))
+    _feed(conn,
+          {"t": "twitchBonus", "tipo": "xp", "canal": "pokeidle", "ate": 0},
+          {"t": "kickBonus", "tipo": "xp", "canal": "pokeidle", "ate": -5})
+    snap = account_snapshot(conn)
+    assert "bonus" not in snap["twitch"]
+    assert "bonus" not in (snap["kick"] or {})
+    assert conn.lives_bonus == {"twitch": {}, "kick": {}}
+
+
+def test_bonus_mais_velho_nao_regride_o_mais_novo():
+    """SHOULD-FIX (b): `ate` é epoch absoluto; frame atrasado não sobrescreve."""
+    conn = _conn(_welcome(eu={"twitch": {**EU_TWITCH, "bonus": {}}}))
+    _feed(conn,
+          {"t": "twitchBonus", "tipo": "xp", "canal": "novo", "ate": ATE})
+    # frame fora de ordem, mais velho: nem o epoch nem o canal regridem
+    _feed(conn, {"t": "twitchBonus", "tipo": "xp", "canal": "velho",
+                 "ate": ATE - 60_000})
+    tw = account_snapshot(conn)["twitch"]
+    assert tw["bonus"]["xp"] == ATE
+    assert tw["bonusCanal"]["xp"] == "novo"
+    # welcome traz o bônus real; frame atrasado anterior a ele também não regride
+    conn._apply_welcome(_welcome(eu={"twitch": {
+        **EU_TWITCH, "bonus": {"captura": ATE}}}))
+    _feed(conn, {"t": "twitchBonus", "tipo": "captura", "canal": "velho",
+                 "ate": ATE - 120_000})
+    assert account_snapshot(conn)["twitch"]["bonus"]["captura"] == ATE
+
+
+def test_captura_dump_off_mantem_o_snapshot_identico(monkeypatch, tmp_path):
+    """Fatia A desligada não muda o caminho normal do welcome nem do handler."""
+    frames = [
+        {"t": "twitchBonus", "tipo": "xp", "canal": "pokeidle", "ate": ATE},
+        {"t": "twitchRecusa", "motivo": "proprioCanal", "canal": "zneh_1"},
+    ]
+    monkeypatch.delenv(lives_capture.ENV, raising=False)
+    desligada = _conn(_welcome(eu={"twitch": EU_TWITCH}))
+    _feed(desligada, *frames)
+    snapshot_desligada = account_snapshot(desligada)
+
+    monkeypatch.setenv(lives_capture.ENV, "1")
+    monkeypatch.setattr(lives_capture, "data_dir", lambda: str(tmp_path))
+    ligada = _conn(_welcome(eu={"twitch": EU_TWITCH}))
+    _feed(ligada, *frames)
+    snapshot_ligada = account_snapshot(ligada)
+
+    assert (tmp_path / lives_capture.FILE_NAME).exists(), "o dump ligado gravou"
+    assert snapshot_desligada == snapshot_ligada
 
 
 def test_loja_boosts_reach_the_snapshot():
