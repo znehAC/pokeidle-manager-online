@@ -162,7 +162,8 @@ async def execute(request, store, account_id: int, run: Callable[[], Awaitable[A
         try:
             result = await run()
         except Exception:
-            log.exception("comando (conta %s, chave %s) falhou depois da reserva", account_id, key)
+            log.exception("comando (conta %s, chave %s) falhou depois da reserva",
+                          account_id, _key_ref(key))
             result = _error(500, "internal_error", "Erro interno ao executar o comando.")
         status, media, text = _normalize(result)
         store.finish_command(account_id, key, status, text, media)

@@ -365,7 +365,8 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
         saldo conferido no `estado` do jogo, e NENHUM retry — uma chamada, um frame. Uma conta
         executa UMA compra por vez: outra chave com compra em voo recebe 409 `compra_em_curso`
         sem frame. A confirmação exige a evidência do produto (`vipAte` avançando, `atrasados`
-        ativo) e a cobrança exata (dentro do teto, sem saldo negativo); sem ela a resposta é 504
+        ativo) e a cobrança dentro do teto, sem saldo negativo (cobrança menor que o declarado
+        vem com `cobranca_ambigua: true`); sem ela a resposta é 504
         `compra_nao_confirmada` com desfecho `unknown` (saldo não medido vem `null`, nunca 0),
         e cobrança divergente é 502 `cobranca_divergente`. Quem chamou lê o saldo antes de decidir.
         """
@@ -409,7 +410,11 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 return JSONResponse({"error": "preço acima do teto declarado", "code": "acima_do_teto",
                                      "preco": preco, "max_diamonds": body.max_diamonds}, status_code=409)
 
-            before = int(est.get("diamonds", eu.get("diamonds", 0)) or 0)
+            # `diamonds` presente e None não é zero: cai para `eu.diamonds`, como o poll faz.
+            d_before = est.get("diamonds")
+            if d_before is None:
+                d_before = eu.get("diamonds")
+            before = int(d_before or 0)
             if before < preco:
                 return JSONResponse({"error": "saldo insuficiente", "code": "saldo_insuficiente",
                                      "diamonds": before, "preco": preco}, status_code=409)
@@ -459,16 +464,23 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                     # produto e o débito. Enquanto a cobrança não aparece é 504 `unknown`, nunca
                     # 502 — afirmar divergência aqui é falso positivo (regressão barrada).
                     continue
-                if spent != preco or spent > body.max_diamonds or after < 0:
+                # 502 só quando passou do autorizado (dinheiro saiu A MAIS que o contrato).
+                if spent > preco or spent > body.max_diamonds or after < 0:
                     return JSONResponse({"error": "cobrança divergiu do preço declarado",
                                          "code": "cobranca_divergente", "confirmed": False,
                                          "id": body.id, "preco": preco,
                                          "diamonds_before": before, "diamonds_after": after,
                                          "spent": spent, "max_diamonds": body.max_diamonds},
                                         status_code=502)
-                return {"ok": True, "confirmed": True, "id": body.id, "preco": preco,
+                # 0 < spent <= preco: produto entregue e débito medido. Cobrança menor que o
+                # declarado (prorrateado ou crédito concorrente) não é divergência contra nós,
+                # mas não dá para distinguir — o flag diz que a cobrança é ambígua.
+                resp = {"ok": True, "confirmed": True, "id": body.id, "preco": preco,
                         "diamonds_before": before, "diamonds_after": after,
                         "spent": spent, "vip_ate": vip, "atrasados": atr}
+                if spent < preco:
+                    resp["cobranca_ambigua"] = True
+                return resp
 
             # Desfecho DESCONHECIDO, nunca falha da compra: o dinheiro pode ter saído sem a
             # evidência do produto ter chegado. O corpo manda reler o saldo e proíbe o reenvio;

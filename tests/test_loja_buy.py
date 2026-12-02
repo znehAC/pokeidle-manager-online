@@ -1,4 +1,5 @@
 """Compra na loja em diamante (`loja.comprar`): allow-list fechada, teto duro, um frame, sem retry."""
+import hashlib
 import json
 import time
 import types
@@ -238,6 +239,50 @@ def test_saldo_negativo_vira_502(env):
     assert len(ws.sent) == 1
 
 
+def test_cobranca_acima_do_preco_sem_estourar_teto_vira_502(env):
+    """Cobrança acima do preço mas abaixo do teto: 502 pelo `spent > preco`, não pelo teto."""
+    ws = bind(env, lambda conn: _cobra(conn, 50))
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(45),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 502, r.text
+    body = r.json()
+    assert body["code"] == "cobranca_divergente" and body["confirmed"] is False
+    assert body["spent"] == 50 and body["max_diamonds"] == 1010
+    assert body["diamonds_after"] == 960
+    assert len(ws.sent) == 1
+
+
+def test_cobranca_abaixo_do_preco_certifica_com_flag_ambigua(env):
+    """Cobrança menor que o declarado (prorrateado/crédito concorrente): 200 + `cobranca_ambigua`."""
+    ws = bind(env, lambda conn: _cobra(conn, 5))
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(41),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["confirmed"] is True and body["spent"] == 5
+    assert body["cobranca_ambigua"] is True
+    assert body["diamonds_after"] == 1005
+    assert len(ws.sent) == 1
+
+
+def test_debito_com_credito_na_mesma_janela_certifica_com_flag(env):
+    """Débito de 1.000 e +50 de loot no mesmo estado: 200 `spent:950` + flag, nunca 502."""
+    def efeito(conn):
+        loja = conn.estado.setdefault("loja", {})
+        conn.estado["diamonds"] = conn.estado["diamonds"] - 1000 + 50
+        loja["atrasados"] = {"alvo": 3093, "mult": 500}
+
+    ws = bind(env, efeito)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(42),
+                        json={"id": "atrasados", "max_diamonds": 1010, "preco_visto": 1000})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["confirmed"] is True and body["spent"] == 950
+    assert body["cobranca_ambigua"] is True
+    assert body["diamonds_after"] == 60
+    assert len(ws.sent) == 1
+
+
 def test_loot_no_meio_do_poll_nao_certifica(env):
     """+50 de loot durante o poll muda `diamonds` mas não é evidência de produto: sem certificar."""
     ws = bind(env, lambda conn: conn.estado.__setitem__("diamonds", conn.estado["diamonds"] + 50))
@@ -282,6 +327,26 @@ def test_504_le_o_saldo_de_eu_quando_o_topo_some(env):
                         json={"id": "vip30", "max_diamonds": 1010})
     assert r.status_code == 504, r.text
     assert r.json()["diamonds_after"] == 1010                    # medido em `eu`, não 0
+    assert len(ws.sent) == 1
+
+
+def test_saldo_none_no_topo_cai_para_eu_e_compra(env):
+    """`diamonds` presente e None não é 0: cai para `eu.diamonds` (mesma convenção do poll)."""
+    env.conn.estado["diamonds"] = None
+    env.conn.estado.setdefault("eu", {})["diamonds"] = 1010
+
+    def efeito(conn):
+        conn.estado["eu"]["diamonds"] = 1000
+        conn.estado.setdefault("loja", {})["vipAte"] = int(time.time() * 1000) + 30 * 86400_000
+
+    ws = bind(env, efeito)
+    r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(43),
+                        json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["confirmed"] is True and body["spent"] == 10
+    assert body["diamonds_before"] == 1010 and body["diamonds_after"] == 1000
+    assert "cobranca_ambigua" not in body
     assert len(ws.sent) == 1
 
 
@@ -422,6 +487,21 @@ def test_lock_liberado_quando_o_envio_estoura(env):
     assert b.status_code == 200, b.text
     assert b.json()["confirmed"] is True
     assert len(ws.sent) == 2
+
+
+def test_erro_pos_reserva_nao_loga_a_chave_crua(env, caplog):
+    """O caminho 500 loga o ref sha12 da chave, nunca o valor (contrato do `key_ref`)."""
+    def boom(conn):
+        raise RuntimeError("ws caiu")
+
+    bind(env, boom)
+    chave = hk(44)["X-Idempotency-Key"]
+    with caplog.at_level("ERROR", logger="idempotency"):
+        r = env.client.post("/api/accounts/1/loja/comprar", headers=hk(44),
+                            json={"id": "vip30", "max_diamonds": 1010})
+    assert r.status_code == 500 and r.json()["code"] == "internal_error"
+    assert chave not in caplog.text
+    assert hashlib.sha256(chave.encode()).hexdigest()[:12] in caplog.text
 
 
 def test_lock_e_por_conta_duas_contas_correm_juntas(env):
