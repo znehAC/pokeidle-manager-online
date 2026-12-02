@@ -29,6 +29,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 import catalogo
 import config
+import lives_capture
 from balls import BallManager
 from config import AccountConfig, Settings
 from hunt import HuntManager
@@ -603,6 +604,10 @@ class AccountConnection:
                 self.frames += 1
                 msg = _parse(raw)
                 self._check_erro(msg)
+                if msg.get("t") in lives_capture.TYPES:
+                    # Fatia A: só mede o shape real do bônus/recusa (default OFF).
+                    # Sem handler e sem re-emit: o frame segue o fluxo normal abaixo.
+                    lives_capture.record(self.acc.name, msg)
                 if msg.get("t") == "sessao.renovada" and msg.get("token"):
                     # O jogo renova o token da sessão; sem guardar o novo, o antigo vence.
                     self.acc = replace(self.acc, token=str(msg["token"]))
