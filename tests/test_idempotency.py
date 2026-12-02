@@ -175,6 +175,8 @@ def test_missing_key_on_money_route_returns_400_and_touches_nothing(env):
     conn.restock_now = restock
     routes = [
         ("/api/market/buy", buy_body(env.acc1)),
+        ("/api/market/sell", {"account_id": env.acc1, "pokemon_id": 123, "price": 100,
+                              "currency": "orb", "days": 3}),
         ("/api/sell-depot", None),
         (f"/api/bosses/{env.acc1}/revive", {"on": True}),
         (f"/api/accounts/{env.acc1}/equip", {"kind": "ball", "id": 4}),

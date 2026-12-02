@@ -97,3 +97,88 @@ def test_captura_explodindo_nao_derruba_a_sessao(monkeypatch):
         assert await task is None            # engolida: não levanta
 
     asyncio.run(run())
+
+
+# ------------------------------------------------------------------ limites vivos do mercado
+MERCADO_COMPLETO = {
+    "pokemonMin": {"level": 50, "nota": 5.5},
+    "taxaDiaria": 100000,
+    "diasMin": 1,
+    "diasMax": 30,
+    "precoMinGold": 10,
+    "precoMinOrb": 1,
+    "maxAnunciosPokemon": 6,
+}
+
+
+def test_parse_mercado_captura_os_limites():
+    got = catalogo.parse_mercado({"mercado": MERCADO_COMPLETO, "economia": {"maxAnuncios": 40}})
+    assert got == {
+        "mercado_pk_min_level": 50,
+        "mercado_pk_min_nota": 5.5,
+        "mercado_taxa_diaria": 100000,
+        "mercado_dias_min": 1,
+        "mercado_dias_max": 30,
+        "mercado_preco_min_gold": 10,
+        "mercado_preco_min_orb": 1,
+        "mercado_max_anuncios_pk": 6,
+        "mercado_max_anuncios": 40,
+    }
+
+
+def test_parse_mercado_sem_chave_e_campo_ausente_dao_null():
+    vazio = catalogo.parse_mercado({})
+    assert set(vazio) == {nome for nome, _tipo in catalogo._MERCADO_COLUNAS}
+    assert all(v is None for v in vazio.values())          # ausente = NULL, não zero
+
+    parcial = catalogo.parse_mercado({"mercado": {"diasMin": 0, "diasMax": 0}, "economia": {}})
+    assert parcial["mercado_dias_min"] == 0                # zero publicado pelo jogo continua 0
+    assert parcial["mercado_dias_max"] == 0
+    assert parcial["mercado_taxa_diaria"] is None
+    assert parcial["mercado_max_anuncios"] is None
+    assert catalogo.parse_mercado({"mercado": {"diasMin": "1"}})["mercado_dias_min"] is None
+
+
+def test_captura_grava_os_limites_do_mercado(tmp_path):
+    db = str(tmp_path / "catalogo.db")
+    welcome = _welcome()
+    welcome["mercado"] = MERCADO_COMPLETO
+    welcome["economia"] = {"maxAnuncios": 40}
+    assert asyncio.run(catalogo.capture_daily("ACC1", welcome, db_path=db,
+                                              now=DIA, fetch_precos=_no_precos())) is True
+    row = _row(db, "2026-12-01")
+    assert row["mercado_pk_min_level"] == 50
+    assert row["mercado_pk_min_nota"] == 5.5
+    assert row["mercado_taxa_diaria"] == 100000
+    assert row["mercado_dias_min"] == 1 and row["mercado_dias_max"] == 30
+    assert row["mercado_preco_min_gold"] == 10 and row["mercado_preco_min_orb"] == 1
+    assert row["mercado_max_anuncios_pk"] == 6
+    assert row["mercado_max_anuncios"] == 40
+
+
+def test_welcome_sem_mercado_grava_null_nao_zero(tmp_path):
+    db = str(tmp_path / "catalogo.db")
+    assert asyncio.run(catalogo.capture_daily("ACC1", _welcome(), db_path=db,
+                                              now=DIA, fetch_precos=_no_precos())) is True
+    row = _row(db, "2026-12-01")
+    for nome, _tipo in catalogo._MERCADO_COLUNAS:
+        assert row[nome] is None
+
+
+def test_banco_antigo_ganha_as_colunas_de_mercado(tmp_path):
+    db = str(tmp_path / "catalogo.db")
+    with sqlite3.connect(db) as c:                          # schema de antes da fatia
+        c.executescript("""
+            CREATE TABLE captura (
+                dia TEXT PRIMARY KEY, account TEXT, captured_at INTEGER, welcome_sha256 TEXT,
+                produtos TEXT, avisos TEXT, loja TEXT, hunts TEXT, diamantes_precos TEXT);
+            INSERT INTO captura(dia, account) VALUES ('2026-11-30', 'ACC0');
+        """)
+    welcome = _welcome()
+    welcome["mercado"] = MERCADO_COMPLETO
+    assert asyncio.run(catalogo.capture_daily("ACC1", welcome, db_path=db,
+                                              now=DIA, fetch_precos=_no_precos())) is True
+    row = _row(db, "2026-12-01")
+    assert row["mercado_dias_max"] == 30
+    assert _row(db, "2026-11-30")["account"] == "ACC0"      # a linha antiga segue legível
+

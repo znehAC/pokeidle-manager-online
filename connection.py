@@ -544,6 +544,7 @@ class AccountConnection:
         log.info("[%s] bosses: %d no catálogo, %d com arena", self.acc.name, len(self.boss_catalog), len(self.boss_playable))
         m = welcome.get("mercado")  # catálogo da vitrine + limites (preço mínimo, espera de compra)
         self.mercado_cfg = m if isinstance(m, dict) else {}
+        self.market.mercado_cfg = self.mercado_cfg      # criar() valida diasMin/diasMax do welcome
         self._reset_lives_frames()
         self.note_lives_links(welcome)
 

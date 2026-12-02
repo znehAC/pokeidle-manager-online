@@ -42,11 +42,73 @@ CREATE TABLE IF NOT EXISTS captura (
     avisos TEXT,
     loja TEXT,
     hunts TEXT,
-    diamantes_precos TEXT
+    diamantes_precos TEXT,
+    mercado_pk_min_level INTEGER,
+    mercado_pk_min_nota REAL,
+    mercado_taxa_diaria INTEGER,
+    mercado_dias_min INTEGER,
+    mercado_dias_max INTEGER,
+    mercado_preco_min_gold INTEGER,
+    mercado_preco_min_orb INTEGER,
+    mercado_max_anuncios_pk INTEGER,
+    mercado_max_anuncios INTEGER
 );
 """
 
+# colunas de `welcome["mercado"]` (limites vivos) e o tipo no SQLite; a migração
+# abaixo as cria em bancos antigos, porque CREATE TABLE IF NOT EXISTS não altera tabela.
+_MERCADO_COLUNAS = (
+    ("mercado_pk_min_level", "INTEGER"),
+    ("mercado_pk_min_nota", "REAL"),
+    ("mercado_taxa_diaria", "INTEGER"),
+    ("mercado_dias_min", "INTEGER"),
+    ("mercado_dias_max", "INTEGER"),
+    ("mercado_preco_min_gold", "INTEGER"),
+    ("mercado_preco_min_orb", "INTEGER"),
+    ("mercado_max_anuncios_pk", "INTEGER"),
+    ("mercado_max_anuncios", "INTEGER"),
+)
+
 Fetch = Callable[[], Awaitable[str | None]]
+
+
+def _num(value: Any) -> int | float | None:
+    """Número do welcome; ausente/ inválido vira NULL (nunca zero). bool não é número."""
+    if isinstance(value, bool):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def parse_mercado(welcome: dict) -> dict:
+    """Limites de mercado publicados no welcome, campo a campo.
+
+    `pokemonMin{level,nota}` e os demais vêm de `welcome["mercado"]`; `economia.maxAnuncios`
+    vem de `welcome["economia"]`. Chave ausente ou valor estranho → None.
+    """
+    m = welcome.get("mercado") if isinstance(welcome, dict) else None
+    m = m if isinstance(m, dict) else {}
+    pm = m.get("pokemonMin") if isinstance(m.get("pokemonMin"), dict) else {}
+    eco = welcome.get("economia") if isinstance(welcome, dict) else None
+    eco = eco if isinstance(eco, dict) else {}
+    return {
+        "mercado_pk_min_level": _num(pm.get("level")),
+        "mercado_pk_min_nota": _num(pm.get("nota")),
+        "mercado_taxa_diaria": _num(m.get("taxaDiaria")),
+        "mercado_dias_min": _num(m.get("diasMin")),
+        "mercado_dias_max": _num(m.get("diasMax")),
+        "mercado_preco_min_gold": _num(m.get("precoMinGold")),
+        "mercado_preco_min_orb": _num(m.get("precoMinOrb")),
+        "mercado_max_anuncios_pk": _num(m.get("maxAnunciosPokemon")),
+        "mercado_max_anuncios": _num(eco.get("maxAnuncios")),
+    }
+
+
+def _migrar_mercado(db: sqlite3.Connection) -> None:
+    """Adiciona as colunas de mercado que faltam em um catalogo.db já existente."""
+    have = {row[1] for row in db.execute("PRAGMA table_info(captura)")}
+    for nome, tipo in _MERCADO_COLUNAS:
+        if nome not in have:
+            db.execute(f"ALTER TABLE captura ADD COLUMN {nome} {tipo}")
 
 
 def default_db_path() -> str:
@@ -116,20 +178,30 @@ async def capture_daily(account: str, welcome: dict, *, db_path: str | None = No
         db = sqlite3.connect(path)
         try:
             db.executescript(_SCHEMA)
+            _migrar_mercado(db)
             if db.execute("SELECT 1 FROM captura WHERE dia = ?", (dia,)).fetchone():
                 return False
             est = welcome.get("estado") if isinstance(welcome.get("estado"), dict) else {}
             precos = await (fetch_precos or _fetch_precos)()
+            merc = parse_mercado(welcome)
             cur = db.execute(
                 "INSERT OR IGNORE INTO captura(dia, account, captured_at, welcome_sha256,"
-                " produtos, avisos, loja, hunts, diamantes_precos)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " produtos, avisos, loja, hunts, diamantes_precos, mercado_pk_min_level,"
+                " mercado_pk_min_nota, mercado_taxa_diaria, mercado_dias_min, mercado_dias_max,"
+                " mercado_preco_min_gold, mercado_preco_min_orb, mercado_max_anuncios_pk,"
+                " mercado_max_anuncios)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (dia, account, int(agora * 1000), _sha256_welcome(welcome),
                  _block(welcome.get("lojaProdutos", est.get("lojaProdutos"))),
                  _block(welcome.get("avisos", est.get("avisos"))),
                  _block(est.get("loja")),
                  _block(welcome.get("hunts")),
-                 _block(precos)))
+                 _block(precos),
+                 merc["mercado_pk_min_level"], merc["mercado_pk_min_nota"],
+                 merc["mercado_taxa_diaria"], merc["mercado_dias_min"],
+                 merc["mercado_dias_max"], merc["mercado_preco_min_gold"],
+                 merc["mercado_preco_min_orb"], merc["mercado_max_anuncios_pk"],
+                 merc["mercado_max_anuncios"]))
             db.commit()
             if cur.rowcount == 1:
                 log.info("[%s] catálogo do dia %s capturado", account, dia)

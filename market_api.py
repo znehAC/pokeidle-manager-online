@@ -18,7 +18,7 @@ from auth import Auth
 import idempotency
 import market_hub
 import market_stats
-from market import MarketError
+from market import MarketError, MarketValidationError
 from market_hub import HubClient, HubError
 from market_service import MarketService, today_key
 
@@ -93,6 +93,15 @@ class BuyIn(BaseModel):
     price: int = Field(ge=1)          # preço unitário que o painel mostrou
     moeda: Literal["gold", "orb"]
     account_id: int = Field(ge=1)
+
+
+class SellIn(BaseModel):
+    account_id: int = Field(ge=1)
+    pokemon_id: int = Field(ge=1)
+    price: int = Field(ge=1)
+    currency: Literal["orb", "gold"]
+    days: int = Field(ge=1)           # a faixa real (diasMin..diasMax) é a do welcome; valida em MarketClient.criar
+    qty: int = Field(1, ge=1)         # pokemon é instância única: a rota só aceita 1
 
 
 def register_market_routes(app: FastAPI, manager: "AccountManager", store: "Store", auth: Auth) -> MarketService:
@@ -429,5 +438,56 @@ def register_market_routes(app: FastAPI, manager: "AccountManager", store: "Stor
 
         # Dinheiro: exige X-Idempotency-Key; o replay devolve a compra já feita sem entrar no sorteio de novo.
         return await idempotency.execute(request, store, body.account_id, _run, required=True)
+
+    @app.post("/api/market/sell", responses={
+        200: {"description": "Resultado cru de MarketClient.criar: status criado|limite|recusado|tfa_requerido|"
+                             "timeout|protocol_drift|indeterminado. Recusa de negócio vem em `code` (chave crua); "
+                             "nunca um 200 \"ok\"."},
+        400: {"description": "X-Idempotency-Key ausente ou fora de 8–200 caracteres, ou recusa local tipada "
+                             "(code qtd_invalida / preco_abaixo_min): nenhum frame é enviado."},
+        409: {"description": "Conta offline, validação local (preço/moeda/dias), erro de mercado, conflito de "
+                             "idempotência (idempotency_key_reused / command_in_flight) ou venda já em curso "
+                             "na conta (compra_em_curso): corpo {error, code}."},
+        503: {"description": "Idempotência indisponível (aplicação sem banco): a rota não executa."},
+    })
+    async def sell(request: Request, body: SellIn, tok: str | None = Query(None, alias="token")):
+        """Cria um anúncio de Pokémon (venda). O servidor responde por evento, não request/response.
+
+        Anúncio cobra taxa diária, então exige `X-Idempotency-Key`: o replay devolve o resultado
+        gravado (inclusive recusa/timeout/tfa_requerido/protocol_drift) sem reenviar frame nem
+        cobrar de novo. A chave é por conta + `pokemon_id` (o corpo entra no hash do comando): uma
+        remessa com 10 Pokémon usa 10 chaves distintas; a mesma chave com outro `pokemon_id` é 409
+        `idempotency_key_reused`, nunca dedupe silencioso.
+
+        `single_flight`: no máximo uma venda em execução por conta (o frame de cada venda fica no
+        ar até o evento casar); outra chave na mesma conta durante a execução recebe 409
+        `compra_em_curso`, sem enviar frame. `pokemon` é instância única: `qty` != 1 é 400 local."""
+        if (r := guard(request, tok)):
+            return r
+        if body.qty != 1:      # valida antes de reservar a chave: nada vai ao socket
+            return JSONResponse({"error": "o anúncio de pokémon é de 1 unidade (qty precisa ser 1)",
+                                 "code": "qtd_invalida"}, status_code=400)
+
+        async def _run():
+            c = svc.pick(body.account_id)
+            if c is None:
+                return JSONResponse({"error": "a conta escolhida está offline"}, status_code=409)
+            try:
+                res = await c.market.criar(body.pokemon_id, body.price, body.currency, body.days, qtd=body.qty)
+            except MarketValidationError as e:
+                # recusa local tipada (ex.: preço abaixo do mínimo do welcome): nenhum frame saiu
+                return JSONResponse({"error": str(e), "code": e.code}, status_code=400)
+            except MarketError as e:
+                return fail(e)
+            store.add_market_log(body.account_id, None, res["status"],
+                                 f"anúncio manual: pokemon {body.pokemon_id} ×{body.qty} a {body.price} "
+                                 f"({body.currency}, {body.days}d): {res['status']}")
+            return res
+
+        # Dinheiro (taxa diária): exige X-Idempotency-Key; recusa/timeout/tfa/drift ficam gravados
+        # como desfecho terminal e liberam a reserva. `single_flight` serializa as vendas da conta
+        # (sem lock, erro sem id não distingue a operação: no máximo 1 frame de mercado por vez).
+        return await idempotency.execute(request, store, body.account_id, _run, required=True,
+                                         single_flight=True)
 
     return svc

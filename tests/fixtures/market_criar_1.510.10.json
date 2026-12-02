@@ -1,0 +1,32 @@
+{
+  "_fonte": "app-1.510.10.js do cliente vivo (snapshot do Farejador em ~/dev/tmp/farejador-market-recon-20261202/, TTL 7d)",
+  "_linhas": {
+    "request": 53912,
+    "aba_criado": 50886,
+    "marketCriado": 33322,
+    "marketLimitePokemon": 33329,
+    "tfaPedir": 33420,
+    "erro": 2128
+  },
+  "request": {
+    "t": "market.criar",
+    "tipo": "pokemon",
+    "itemId": null,
+    "pokemonId": 123,
+    "casaId": null,
+    "bicicletaId": null,
+    "qtd": 1,
+    "preco": 100,
+    "moeda": "orb",
+    "dias": 3
+  },
+  "respostas": {
+    "aba_criado": {"t": "market", "aba": "criado"},
+    "marketCriado": {"t": "batalha", "ev": [{"k": "marketCriado", "descricao": "1× Shedinja Nv 100"}]},
+    "marketLimitePokemon": {"t": "batalha", "ev": [{"k": "marketLimitePokemon",
+                                                    "anuncios": [{"ficha": {"id": 123, "level": 100}, "preco": 100, "moeda": "orb"}],
+                                                    "max": 3}]},
+    "tfaPedir": {"t": "batalha", "ev": [{"k": "tfaPedir", "acao": "anuncio", "erro": null, "ms": null}]},
+    "erro": {"t": "erro", "chave": "market.semSaldo"}
+  }
+}
