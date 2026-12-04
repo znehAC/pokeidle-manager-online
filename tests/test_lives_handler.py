@@ -217,3 +217,32 @@ def test_loja_boosts_reach_the_snapshot():
         "boosts": {"xp": ATE}, "boostsPausados": {}, "vipAte": ATE}
     sem_loja = _conn(_welcome(eu={"twitch": EU_TWITCH}))
     assert "loja" not in account_snapshot(sem_loja)
+
+
+def test_lives_events_inside_batalha_ev(monkeypatch, tmp_path):
+    """No servidor real (app.js aoEvento), twitchBonus/kickBonus/Recusa chegam
+    dentro de `batalha.ev` com chave `k` (não como frame top-level `t`)."""
+    monkeypatch.setenv(lives_capture.ENV, "1")
+    monkeypatch.setattr(lives_capture, "data_dir", lambda: str(tmp_path))
+    eu_twitch = {k: v for k, v in EU_TWITCH.items() if k != "bonus"}
+    eu_kick = {"vinculado": True, "login": "zneh_1", "pct": 15, "minutos": 60}
+    conn = _conn(_welcome(eu={"twitch": eu_twitch, "kick": eu_kick}))
+    _feed(
+        conn,
+        {
+            "t": "batalha",
+            "ev": [
+                {"k": "twitchBonus", "tipo": "xp", "canal": "rodil", "ate": ATE},
+                {"k": "kickBonus", "tipo": "captura", "canal": "yetz", "ate": ATE + 60_000},
+                {"k": "twitchRecusa", "motivo": "proprioCanal", "canal": "zneh_1"},
+            ],
+        },
+    )
+    snap = account_snapshot(conn)
+    assert snap["twitch"]["bonus"] == {"xp": ATE}
+    assert snap["twitch"]["bonusCanal"] == {"xp": "rodil"}
+    assert snap["twitch"]["recusa"] == {"motivo": "proprioCanal", "canal": "zneh_1"}
+    assert snap["kick"]["bonus"] == {"captura": ATE + 60_000}
+    assert snap["kick"]["bonusCanal"] == {"captura": "yetz"}
+    linhas = (tmp_path / lives_capture.FILE_NAME).read_text().splitlines()
+    assert len(linhas) == 3

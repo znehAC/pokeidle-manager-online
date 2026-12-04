@@ -69,11 +69,14 @@ def record(account: str, frame, *, path: str | None = None,
     if not enabled():
         return False
     try:
-        if not isinstance(frame, dict) or frame.get("t") not in TYPES:
+        if not isinstance(frame, dict):
+            return False
+        frame_type = frame.get("t") or frame.get("k")
+        if frame_type not in TYPES:
             return False
         alvo = path or default_path()
         ts = int((time.time() if now is None else now) * 1000)
-        linha = json.dumps({"ts": ts, "account": account, "type": frame.get("t"),
+        linha = json.dumps({"ts": ts, "account": account, "type": frame_type,
                             "payload": frame}, ensure_ascii=False) + "\n"
         dados = linha.encode("utf-8")
         limite = MAX_BYTES if max_bytes is None else max_bytes

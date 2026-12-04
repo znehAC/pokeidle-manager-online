@@ -449,7 +449,7 @@ class AccountConnection:
         e é dele que o classificador do plano de controle tira o evento tipado.
         Frame malformado é ignorado em silêncio (o jogo muda de shape sem avisar).
         """
-        t = msg.get("t")
+        t = msg.get("t") or msg.get("k")
         plat = self._lives_platform(t)
         if t in lives_capture.BONUS:
             tipo = msg.get("tipo")
@@ -467,6 +467,8 @@ class AccountConnection:
             canal = msg.get("canal")
             if isinstance(canal, str) and canal:
                 self.lives_bonus_canal[plat][tipo] = canal
+            log.info("[%s] lives bonus %s.%s ate=%s canal=%s",
+                     self.acc.name, plat, tipo, int(ate), canal)
             return
         motivo = msg.get("motivo")
         canal = msg.get("canal")
@@ -847,6 +849,9 @@ class AccountConnection:
                          self.acc.name, ev.get("id"), ev.get("de"), ev.get("nome"))
             elif k == "evento":
                 self.estado["evento"] = ev.get("evento") if isinstance(ev.get("evento"), dict) else None
+            elif k in lives_capture.TYPES:
+                lives_capture.record(self.acc.name, ev)
+                self._on_lives_frame(ev)
 
     async def evolve_pokemon(self, pokemon_id: int, target_species_id: int) -> None:
         if not self.can_send:
