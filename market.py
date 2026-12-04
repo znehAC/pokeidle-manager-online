@@ -13,6 +13,9 @@ vitrine e compra foram confirmadas por captura, as demais seguem o código do cl
     market.meus           -> {t:"market", aba:"meus", linhas:[anúncio]}
     orbs.painel           -> {t:"orbs", saldo, precos, saques, extrato, caixa, ...}  (SÓ LEITURA)
     market.comprar        -> batalha.ev: marketComprado | aviso market.sorteio / market.sorteioPerdeu
+    market.criar          -> {t:"market", aba:"criado"} e batalha.ev: marketCriado | marketLimitePokemon
+                             | tfaPedir (sem id: a resposta é casada por evento). Evento `market*`
+                             fora desse conjunto com a venda no ar = protocol_drift terminal.
 
 O bot NUNCA envia `orbs.sacar` nem `banco.coins`: saque e envio de dinheiro ficam de fora de
 propósito (dinheiro real, sem estorno).
@@ -35,9 +38,37 @@ CLOCK_WINDOW_S = 300       # amostras do relógio do servidor que valem para est
 FIRE_MARGIN_S = 0.02       # a compra sai 20 ms depois da liberação, nunca antes
 VALID_MOEDAS = ("gold", "orb")
 
+# Desfecho terminal de contrato: o frame ou a resposta não é o shape do cliente que
+# conhecemos. Nada pode ir ao servidor nem ser adivinhado depois disso (dinheiro).
+PROTOCOL_DRIFT = "protocol_drift"
+
+# Frame do anúncio de Pokémon: template ÚNICO, na ordem do cliente 1.510.10. É montado
+# só daqui e conferido contra as chaves obrigatórias antes do `_send`; item/casa/bike vão
+# como `null` explícito (omitir muda o shape e o servidor recusa).
+SELL_FRAME_TEMPLATE = {
+    "t": "market.criar", "tipo": "pokemon", "itemId": None, "pokemonId": None,
+    "casaId": None, "bicicletaId": None, "qtd": None, "preco": None, "moeda": None, "dias": None,
+}
+FRAME_SHAPE: dict[str, frozenset[str]] = {"market.criar": frozenset(SELL_FRAME_TEMPLATE)}
+
+# Eventos de mercado conhecidos enquanto uma venda está no ar. `marketComprado`/`mktSorteio`
+# são da compra: podem chegar juntos e não são drift da venda. Qualquer OUTRO evento
+# `market*`/`mkt*` com venda em voo é resposta fora do contrato (sem id de correlação,
+# esperar 20 s só transformaria o drift em timeout).
+KNOWN_MARKET_EVENTS = frozenset({"marketCriado", "marketLimitePokemon", "tfaPedir",
+                                 "marketComprado", "mktSorteio"})
+
 
 class MarketError(Exception):
     """Falha de uma consulta ao mercado (conta offline, tempo esgotado...)."""
+
+
+class MarketValidationError(MarketError):
+    """Recusa local do pedido (nada foi ao socket): `code` é o código tipado da rota."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
 
 
 def _match_aba(aba: str, **extra):
@@ -52,21 +83,26 @@ class _Buy:
     """Uma compra no ar. A resposta do jogo não traz o ID do anúncio, então várias compras da mesma conta
     são casadas pela ordem de envio (e pelo total, quando o jogo informa)."""
 
-    __slots__ = ("listing_id", "qty", "price", "fut", "state")
+    __slots__ = ("listing_id", "qty", "price", "fut", "state", "erro_code")
 
     def __init__(self, listing_id: int, qty: int, price: int, fut) -> None:
         self.listing_id, self.qty, self.price, self.fut = listing_id, qty, price, fut
         self.state = "enviada"        # -> "sorteio" quando o jogo confirma que entrou no sorteio
+        # `erro` sem id chegando com uma VENDA também no ar: candidato a recusa DESTA compra.
+        # Só vale se nada confirmar a compra; um `marketComprado` posterior sobrescreve.
+        self.erro_code: str | None = None
 
 
 class MarketClient:
-    def __init__(self, account_name: str, estado: dict) -> None:
+    def __init__(self, account_name: str, estado: dict, mercado_cfg: dict | None = None) -> None:
         self.account_name = account_name
         self.estado = estado
+        self.mercado_cfg = mercado_cfg if isinstance(mercado_cfg, dict) else {}   # welcome.mercado (limites)
         self._ws = None
         self._lock = asyncio.Lock()            # um pedido de consulta por vez
         self._waiter: tuple | None = None      # (match_fn, future)
         self._buys: list[_Buy] = []            # compras no ar (podem ser várias ao mesmo tempo)
+        self._sells: list = []                 # anúncios no ar (resposta por evento, sem id)
         self._last_sent = 0.0
         self._seq = 0
         self._fixed_offset = 0                 # usado enquanto não há amostra (e nos testes)
@@ -88,8 +124,12 @@ class MarketClient:
         for b in self._buys:
             if not b.fut.done():
                 b.fut.set_exception(exc)
+        for fut in self._sells:
+            if not fut.done():
+                fut.set_exception(exc)
         self._waiter = None
         self._buys = []
+        self._sells = []
 
     @property
     def online(self) -> bool:
@@ -146,12 +186,18 @@ class MarketClient:
                 self.note_server_time(agora)
             return
         if t in ("market", "orbs"):
+            if t == "market" and self._sells:
+                # criação de anúncio: o servidor confirma com `aba:"criado"` (sem id) ou recusa com chave
+                if msg.get("aba") == "criado":
+                    self._settle_sell({"status": "criado", "detail": msg.get("descricao") or ""})
+                elif msg.get("chave") or msg.get("erro"):
+                    self._settle_sell_recusa(str(msg.get("chave") or msg.get("erro")))
             w = self._waiter
             if w is not None and not w[1].done() and w[0](msg):
                 w[1].set_result(msg)
             return
         if t == "erro":
-            self._settle(self._oldest("enviada"), {"status": "recusado", "detail": str(msg.get("chave") or "erro")})
+            self._handle_erro(msg)
             return
         if t != "batalha":
             return
@@ -174,6 +220,38 @@ class MarketClient:
         if b is not None and not b.fut.done():
             b.fut.set_result(result)
 
+    def _settle_sell(self, result: dict) -> None:
+        """Fecha o anúncio mais antigo no ar (a resposta de criação não traz id)."""
+        for fut in self._sells:
+            if not fut.done():
+                fut.set_result(result)
+                break
+
+    def _settle_sell_recusa(self, code: str) -> None:
+        """Recusa de mercado para a venda — mas só se ela for mesmo da venda.
+
+        `erro`/`market` não trazem id de correlação: com uma COMPRA também no ar, atribuir o
+        `code` à venda (ou concluir a compra como `recusado`) seria chute. Concluir a compra
+        descartaria um `marketComprado` real que chega logo depois. Então a compra CONTINUA
+        pendente — o `marketComprado` ainda casa e sobrescreve —, o código fica anotado nela
+        como candidato (se nada confirmar a compra, o timeout dela sai `recusado` com esse
+        código), e a venda fica `indeterminado`, que a leg 3 reconcilia por `/api/market/mine`."""
+        b = self._oldest("enviada")
+        if b is not None:
+            if b.erro_code is None:
+                b.erro_code = code
+            self._settle_sell({"status": "indeterminado",
+                               "detail": "erro de mercado sem id com compra em voo"})
+            return
+        self._settle_sell({"status": "recusado", "code": code, "detail": code})
+
+    def _handle_erro(self, msg: dict) -> None:
+        code = str(msg.get("chave") or msg.get("msg") or "erro")
+        if self._sells:
+            self._settle_sell_recusa(code)
+            return
+        self._settle(self._oldest("enviada"), {"status": "recusado", "detail": code})
+
     def _match_paid(self, ev: dict) -> _Buy | None:
         """De qual compra é este 'comprado'? Pelo total (quantidade × preço); sem isso, pela ordem."""
         pend = self._pending()
@@ -191,6 +269,20 @@ class MarketClient:
         k = ev.get("k")
         if k and (str(k).startswith(("market", "mkt")) or k == "aviso"):
             self._trace("evento", ev)
+        if self._sells and any(not f.done() for f in self._sells):
+            if k == "marketCriado":
+                desc = ev.get("descricao") or ""
+                self._settle_sell({"status": "criado", "detail": desc, "descricao": desc})
+            elif k == "marketLimitePokemon":
+                self._settle_sell({"status": "limite", "anuncios": ev.get("anuncios") or [],
+                                   "max": ev.get("max")})
+            elif k == "tfaPedir":
+                # não tenta resolver o TFA: só expõe o pedido cru para a camada de cima
+                self._settle_sell({"status": "tfa_requerido", "detail": "tfa", "payload": ev})
+            elif k and str(k).startswith(("market", "mkt")) and k not in KNOWN_MARKET_EVENTS:
+                # resposta fora do contrato: esperar o timeout só esconderia o drift
+                self._settle_sell({"status": PROTOCOL_DRIFT,
+                                   "detail": f"evento de mercado fora do contrato: {k}"})
         if self._pending():
             if k == "marketComprado":
                 self._settle(self._match_paid(ev), {"status": "comprado", "detail": ev.get("descricao") or "",
@@ -216,7 +308,11 @@ class MarketClient:
         elif msg == "market.sorteioPerdeu":
             self._settle(self._oldest("sorteio", "enviada"), {"status": "perdeu_sorteio", "detail": "perdeu o sorteio"})
         elif msg.startswith("market."):
-            self._settle(self._oldest("enviada"), {"status": "recusado", "detail": msg})
+            if self._sells:
+                # mesma ambiguidade do frame `erro`: com venda no ar o aviso pode ser a recusa dela
+                self._settle_sell_recusa(msg)
+            else:
+                self._settle(self._oldest("enviada"), {"status": "recusado", "detail": msg})
         elif "anúncio já saiu" in low:
             # outro jogador (ou outra conta) levou antes: o servidor avisa em texto, sem prefixo "market."
             self._settle(self._oldest("enviada"), {"status": "indisponivel", "detail": "o anúncio já foi vendido"})
@@ -319,10 +415,91 @@ class MarketClient:
             log.info("[%s] compra #%s enviada (offset do relógio %+d ms)", self.account_name, listing_id, self.clock_offset_ms)
             return await asyncio.wait_for(asyncio.shield(fut), BUY_TIMEOUT_S)
         except asyncio.TimeoutError:
+            if buy.erro_code:
+                # a recusa sem id chegou enquanto a venda estava no ar e nada confirmou a compra:
+                # é esta a atribuição mais provável, mas só o tempo separou as duas operações
+                return {"status": "recusado", "detail": buy.erro_code}
             return {"status": "timeout", "detail": "sem resposta do servidor"}
         finally:
             if buy in self._buys:
                 self._buys.remove(buy)
+
+    # ------------------------------------------------------------ anúncio (venda)
+    def _dias_validos(self, dias: int) -> int:
+        """Faixa do welcome (`mercado.diasMin/diasMax`), com 1..30 quando ela não veio."""
+        if not isinstance(dias, int) or isinstance(dias, bool):
+            raise MarketError("dias precisa ser inteiro")
+        cfg = self.mercado_cfg if isinstance(self.mercado_cfg, dict) else {}
+        lo = cfg.get("diasMin")
+        hi = cfg.get("diasMax")
+        lo = lo if isinstance(lo, int) and not isinstance(lo, bool) else 1
+        hi = hi if isinstance(hi, int) and not isinstance(hi, bool) else 30
+        if not lo <= dias <= hi:
+            raise MarketError(f"dias fora da faixa permitida ({lo}..{hi})")
+        return dias
+
+    def _preco_min(self, moeda: str) -> int | float | None:
+        """Preço mínimo publicado no welcome para a moeda (`precoMinGold`/`precoMinOrb`)."""
+        cfg = self.mercado_cfg if isinstance(self.mercado_cfg, dict) else {}
+        v = cfg.get("precoMinGold" if moeda == "gold" else "precoMinOrb")
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    @staticmethod
+    def _sell_frame(pokemon_id: int, preco: int, moeda: str, dias: int, qtd: int) -> dict:
+        return {**SELL_FRAME_TEMPLATE, "pokemonId": int(pokemon_id), "qtd": int(qtd),
+                "preco": int(preco), "moeda": moeda, "dias": int(dias)}
+
+    @staticmethod
+    def _frame_drift(frame: dict) -> str | None:
+        """Frame fora das chaves obrigatórias do `t`: desvio de contrato, nada sai."""
+        expected = FRAME_SHAPE.get(frame.get("t"))
+        if expected is None:
+            return f"tipo de frame sem contrato: {frame.get('t')!r}"
+        missing, extra = expected - set(frame), set(frame) - expected
+        if missing or extra:
+            return f"frame fora do contrato: faltam {sorted(missing)}, sobram {sorted(extra)}"
+        return None
+
+    async def criar(self, pokemon_id: int, preco: int, moeda: str, dias: int, qtd: int = 1) -> dict:
+        """Anuncia `qtd` unidades de um Pokémon no mercado. Resultado: {status, ...}.
+
+        status: criado (detail = descrição crua; não há id) | limite ({anuncios, max}) |
+        recusado (code = chave crua) | tfa_requerido (payload cru) | timeout |
+        protocol_drift (frame/resposta fora do contrato; nada é reenviado) |
+        indeterminado (erro sem id com compra em voo: reconciliar com market/mine).
+        O servidor não responde com request/response: o resultado é casado por evento."""
+        moeda = _moeda(moeda)
+        if not isinstance(pokemon_id, int) or isinstance(pokemon_id, bool) or pokemon_id < 1:
+            raise MarketError("pokemon_id precisa ser um inteiro positivo")
+        if not isinstance(qtd, int) or isinstance(qtd, bool) or not isinstance(preco, int) or isinstance(preco, bool):
+            raise MarketError("quantidade e preço precisam ser inteiros")
+        if qtd < 1 or preco < 1:
+            raise MarketError("quantidade e preço precisam ser positivos")
+        if qtd != 1:      # tipo pokemon é instância única: `qtd>1` é campo inventado
+            raise MarketValidationError("qtd_invalida", "o anúncio de pokémon é de 1 unidade (qtd precisa ser 1)")
+        dias = self._dias_validos(dias)
+        preco_min = self._preco_min(moeda)
+        if preco_min is not None and preco < preco_min:
+            raise MarketValidationError("preco_abaixo_min",
+                                        f"preço abaixo do mínimo do mercado ({preco_min} {moeda})")
+        # o frame é montado do template e conferido ANTES de qualquer estado: drift não envia nada
+        frame = self._sell_frame(pokemon_id, preco, moeda, dias, qtd)
+        drift = self._frame_drift(frame)
+        if drift:
+            log.error("[%s] protocol drift no anúncio: %s; nenhum frame enviado", self.account_name, drift)
+            return {"status": PROTOCOL_DRIFT, "detail": drift}
+        fut = asyncio.get_running_loop().create_future()
+        self._sells.append(fut)
+        try:
+            await self._send(frame, urgent=True)
+            log.info("[%s] anúncio enviado (pokemon %s ×%s a %s %s, %s dias)",
+                     self.account_name, pokemon_id, qtd, preco, moeda, dias)
+            return await asyncio.wait_for(asyncio.shield(fut), BUY_TIMEOUT_S)
+        except TimeoutError:
+            return {"status": "timeout", "detail": "sem resposta do servidor"}
+        finally:
+            if fut in self._sells:
+                self._sells.remove(fut)
 
 
 def _moeda(moeda: str) -> str:

@@ -1,14 +1,17 @@
 import asyncio
 import json
+import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 import market_service as ms
+import market
 from auth import Auth
 from manager import AccountManager
-from market import MarketClient, MarketError
+from market import MarketClient, MarketError, MarketValidationError
 from notify import DailyStats, Notifier
 from telemetry import create_app
 
@@ -125,6 +128,209 @@ def test_buy_timeout(monkeypatch):
 
     async def go():
         assert (await make_client().comprar(1, 1, 10, "gold"))["status"] == "timeout"
+
+    run(go())
+
+
+# ------------------------------------------------------------------ criar anúncio (market.criar)
+FIXTURE_CRIAR = json.loads((Path(__file__).parent / "fixtures" / "market_criar_1.510.10.json").read_text())
+
+
+def _criar_client(mercado_cfg=None):
+    mc = MarketClient("acc1", {}, mercado_cfg)
+    mc.bind(FakeWS())
+    return mc
+
+
+def test_criar_frame_is_the_contract_frame():
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, FIXTURE_CRIAR["respostas"]["marketCriado"])
+        res = await mc.criar(123, 100, "orb", 3)
+        assert mc._ws.sent[0] == FIXTURE_CRIAR["request"]          # campos, nulos explícitos e valores
+        assert list(mc._ws.sent[0]) == list(FIXTURE_CRIAR["request"])  # mesma ordem do cliente
+        assert res["status"] == "criado" and res["descricao"] == "1× Shedinja Nv 100"
+
+    run(go())
+
+
+def test_criar_aba_criado_tambem_confirma():
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, FIXTURE_CRIAR["respostas"]["aba_criado"])
+        res = await mc.criar(123, 100, "orb", 3)
+        assert res["status"] == "criado"
+
+    run(go())
+
+
+def test_criar_limite_recusado_tfa_e_timeout(monkeypatch):
+    async def go():
+        mc = _criar_client()
+        ev = FIXTURE_CRIAR["respostas"]["marketLimitePokemon"]
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(mc.handle_frame, ev)
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == "limite" and r["max"] == 3 and r["anuncios"][0]["preco"] == 100
+
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, FIXTURE_CRIAR["respostas"]["erro"])
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == "recusado" and r["code"] == "market.semSaldo"
+
+        # market.* desconhecido com recusa de negócio: a chave crua vai em `code`
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "market", "aba": "falhou", "chave": "market.limiteConta"})
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == "recusado" and r["code"] == "market.limiteConta"
+
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, FIXTURE_CRIAR["respostas"]["tfaPedir"])
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == "tfa_requerido" and r["payload"]["acao"] == "anuncio"
+
+    run(go())
+
+    monkeypatch.setattr("market.BUY_TIMEOUT_S", 0.05)
+
+    async def timeout():
+        assert (await _criar_client().criar(123, 100, "orb", 3))["status"] == "timeout"
+
+    run(timeout())
+
+
+def test_criar_local_validation():
+    async def go():
+        mc = _criar_client({"diasMin": 2, "diasMax": 7})
+        with pytest.raises(MarketError):
+            await mc.criar(123, 0, "orb", 3)                      # preço zero
+        with pytest.raises(MarketError):
+            await mc.criar(123, 100, "usdt", 3)                   # moeda inválida
+        with pytest.raises(MarketError):
+            await mc.criar(123, 100, "orb", 1)                    # abaixo do diasMin do welcome
+        with pytest.raises(MarketError):
+            await mc.criar(123, 100, "orb", 8)                    # acima do diasMax do welcome
+        with pytest.raises(MarketError):
+            await mc.criar(123, 100, "orb", "3")                  # dias precisa ser inteiro
+        with pytest.raises(MarketError):
+            await mc.criar(0, 100, "orb", 3)                      # pokemon_id inválido
+        with pytest.raises(MarketValidationError) as e:
+            await mc.criar(123, 100, "orb", 3, qtd=2)             # pokemon é instância única
+        assert e.value.code == "qtd_invalida"
+        assert not mc._ws.sent                                    # nada saiu no socket
+
+    run(go())
+
+
+def test_criar_frame_drift_sends_nothing_and_is_terminal(monkeypatch):
+    """Tirar uma chave obrigatória do template vira protocol_drift SEM enviar frame."""
+    template = {k: v for k, v in market.SELL_FRAME_TEMPLATE.items() if k != "casaId"}
+    monkeypatch.setattr("market.SELL_FRAME_TEMPLATE", template)
+
+    async def go():
+        mc = _criar_client()
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == market.PROTOCOL_DRIFT == "protocol_drift"
+        assert "casaId" in r["detail"]
+        assert not mc._ws.sent                                    # nenhum frame saiu
+        assert mc._sells == []                                    # nem futuro pendurado
+
+    run(go())
+
+
+def test_criar_unknown_market_event_is_protocol_drift(monkeypatch):
+    """Evento de mercado desconhecido com a venda no ar: drift terminal, não timeout de 20 s."""
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "batalha", "ev": [{"k": "marketCriadoNovo", "descricao": "x"}]})
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == "protocol_drift" and "marketCriadoNovo" in r["detail"]
+        assert mc._sells == []
+
+    run(go())
+
+
+def test_criar_ignores_unrelated_battle_events(monkeypatch):
+    """Evento de batalha que não é de mercado (hunt) não pode derrubar a venda em voo."""
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "batalha", "ev": [{"k": "xpGanho", "xp": 12},
+                                                     {"k": "marketCriado", "descricao": "1× Shedinja Nv 100"}]})
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r["status"] == "criado"
+
+    run(go())
+
+
+def test_erro_with_buy_in_flight_keeps_buy_alive_for_the_real_marketComprado(monkeypatch):
+    """Caso inverso (BLOCKER do regate): o `erro` sem id pode ser a recusa DA VENDA.
+
+    Com venda e compra no ar, a compra NÃO pode ser concluída como `recusado`: ela fica
+    pendente, o `marketComprado` real ainda casa e a compra fecha `comprado`. Só a venda
+    fica `indeterminado`, e nenhuma future sobra depois."""
+    async def go():
+        mc = _criar_client()
+        sell = asyncio.create_task(mc.criar(123, 100, "orb", 3))
+        buy = asyncio.create_task(mc.comprar(5, 1, 10, "gold"))
+        await asyncio.sleep(0.01)
+        assert len([m for m in mc._ws.sent if m["t"] == "market.criar"]) == 1
+        mc.handle_frame({"t": "erro", "chave": "market.semTaxaAnuncio"})   # recusa DA VENDA
+        rs = await sell
+        assert rs["status"] == "indeterminado" and "code" not in rs
+        assert not buy.done() and len(mc._pending()) == 1                  # compra segue no ar
+        mc.handle_frame({"t": "batalha", "ev": [
+            {"k": "marketComprado", "descricao": "1× Cocoon Stone", "total": 10, "moeda": "gold"}]})
+        rb = await buy
+        assert rb["status"] == "comprado" and rb["total"] == 10
+        assert mc._sells == [] and mc._buys == []                          # nada órfão
+
+    run(go())
+
+
+def test_erro_with_buy_in_flight_that_is_the_buy_refusal_still_refuses_the_buy(monkeypatch):
+    """Caso já pinado não regrediu: erro que é a recusa DA COMPRA fecha a compra `recusado`."""
+    monkeypatch.setattr("market.BUY_TIMEOUT_S", 0.05)
+
+    async def go():
+        mc = _criar_client()
+        sell = asyncio.create_task(mc.criar(123, 100, "orb", 3))
+        buy = asyncio.create_task(mc.comprar(5, 1, 10, "gold"))
+        await asyncio.sleep(0.01)
+        mc.handle_frame({"t": "erro", "chave": "market.semSaldo"})          # recusa DA COMPRA
+        rs, rb = await sell, await buy
+        assert rs["status"] == "indeterminado" and "code" not in rs        # não rouba o código
+        assert rb["status"] == "recusado" and rb["detail"] == "market.semSaldo"
+        assert mc._sells == [] and mc._buys == []                          # nada órfão
+
+    run(go())
+
+
+def test_criar_dias_default_range_without_welcome():
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, FIXTURE_CRIAR["respostas"]["aba_criado"])
+        assert (await mc.criar(123, 100, "gold", 30))["status"] == "criado"
+        with pytest.raises(MarketError):
+            await mc.criar(123, 100, "gold", 31)
+        with pytest.raises(MarketError):
+            await mc.criar(123, 100, "gold", 0)
+
+    run(go())
+
+
+def test_criar_does_not_wait_for_request_gap(monkeypatch):
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, FIXTURE_CRIAR["respostas"]["aba_criado"])
+        mc._last_sent = time.monotonic()
+        t0 = time.monotonic()
+        assert (await mc.criar(123, 100, "orb", 3))["status"] == "criado"
+        assert time.monotonic() - t0 < 0.3
 
     run(go())
 
@@ -253,6 +459,195 @@ def test_offline_returns_409(env):
     env.conn.market.unbind()
     r = env.get("/api/market/overview", headers=H)
     assert r.status_code == 409 and "online" in r.json()["error"]
+
+
+SELL_BODY = {"account_id": 1, "pokemon_id": 123, "price": 100, "currency": "orb", "days": 3}
+
+
+def hk(n: int) -> dict:
+    """Login do painel + uma chave de idempotência (8–200 chars) para a venda."""
+    return {**H, "X-Idempotency-Key": f"venda-idem-{n:08d}"}
+
+
+def _responder(env, resposta):
+    def on_send(_msg):
+        asyncio.get_running_loop().call_soon(env.conn.market.handle_frame, resposta)
+    return on_send
+
+
+def _criar_frames(env):
+    return [m for m in env.conn.market._ws.sent if m["t"] == "market.criar"]
+
+
+def test_sell_api_returns_raw_result_and_never_ok_on_refusal(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    frame = FIXTURE_CRIAR
+    env.conn.market._ws.on_send = _responder(env, frame["respostas"]["marketCriado"])
+    r = env.post("/api/market/sell", json=SELL_BODY, headers=hk(1))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "criado" and body["descricao"] == "1× Shedinja Nv 100"
+    assert "ok" not in body
+
+    env.conn.market._ws.on_send = _responder(env, frame["respostas"]["erro"])
+    r = env.post("/api/market/sell", json=SELL_BODY, headers=hk(2))
+    assert r.status_code == 200
+    body = r.json()
+    assert body == {"status": "recusado", "code": "market.semSaldo", "detail": "market.semSaldo"}
+    assert "ok" not in body
+
+
+def test_sell_api_offline_and_validation(env):
+    assert env.post("/api/market/sell", json=SELL_BODY).status_code == 401
+    assert env.post("/api/market/sell", json={**SELL_BODY, "price": 0}, headers=hk(3)).status_code == 422
+    assert env.post("/api/market/sell", json={**SELL_BODY, "currency": "usdt"}, headers=hk(3)).status_code == 422
+    assert env.post("/api/market/sell", json={**SELL_BODY, "days": 0}, headers=hk(3)).status_code == 422
+    env.conn.market.unbind()
+    r = env.post("/api/market/sell", json=SELL_BODY, headers=hk(4))
+    assert r.status_code == 409 and "offline" in r.json()["error"]
+
+
+# ------------------------------------------------------------------ venda + idempotência
+def test_sell_without_key_is_400_and_sends_nothing(env):
+    before = len(_criar_frames(env))
+    r = env.post("/api/market/sell", json=SELL_BODY, headers=H)
+    assert r.status_code == 400 and r.json()["code"] == "missing_idempotency_key"
+    assert len(_criar_frames(env)) == before
+    assert env.store.market_log(5) == []
+    assert env.store._db.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+
+
+def test_sell_same_key_replays_one_frame_and_same_result(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(env, FIXTURE_CRIAR["respostas"]["marketCriado"])
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(10))
+    b = env.post("/api/market/sell", json=SELL_BODY, headers=hk(10))
+    assert a.status_code == b.status_code == 200
+    assert a.json() == b.json() and a.json()["status"] == "criado"
+    assert b.headers.get("X-Idempotent-Replay") == "true"
+    assert len(_criar_frames(env)) == 1                       # replay não reenvia frame
+    assert len(env.store.market_log(10)) == 1                 # nem cobra taxa de novo
+    row = env.store.command_row(1, "venda-idem-00000010")
+    assert row["status"] == "done"                            # desfecho gravado, sem inflight órfão
+
+
+def test_sell_distinct_pokemon_two_keys_two_frames(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(env, FIXTURE_CRIAR["respostas"]["marketCriado"])
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(11))
+    b = env.post("/api/market/sell", json={**SELL_BODY, "pokemon_id": 124}, headers=hk(12))
+    assert a.status_code == b.status_code == 200
+    assert [f["pokemonId"] for f in _criar_frames(env)] == [123, 124]
+
+
+def test_sell_same_key_other_pokemon_is_409_and_sends_once(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(env, FIXTURE_CRIAR["respostas"]["marketCriado"])
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(13))
+    b = env.post("/api/market/sell", json={**SELL_BODY, "pokemon_id": 124}, headers=hk(13))
+    assert a.status_code == 200
+    assert b.status_code == 409 and b.json()["code"] == "idempotency_key_reused"
+    assert len(_criar_frames(env)) == 1                       # nunca dedupe silencioso por conta
+
+
+def test_sell_refusal_with_key_is_terminal_and_not_resent(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(env, FIXTURE_CRIAR["respostas"]["erro"])
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(14))
+    b = env.post("/api/market/sell", json=SELL_BODY, headers=hk(14))
+    assert a.status_code == b.status_code == 200
+    assert a.json() == {"status": "recusado", "code": "market.semSaldo", "detail": "market.semSaldo"}
+    assert b.json() == a.json() and b.headers.get("X-Idempotent-Replay") == "true"
+    assert len(_criar_frames(env)) == 1
+    assert env.store.command_row(1, "venda-idem-00000014")["status"] == "done"
+
+
+def test_sell_timeout_with_key_leaves_no_pending_sell_or_inflight(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    monkeypatch.setattr(market, "BUY_TIMEOUT_S", 0.05)
+    env.conn.market._ws.on_send = None                        # ninguém responde
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(15))
+    assert a.status_code == 200 and a.json()["status"] == "timeout"
+    assert env.conn.market._sells == []                       # nada pendurado no cliente
+    b = env.post("/api/market/sell", json=SELL_BODY, headers=hk(15))
+    assert b.json() == a.json() and b.headers.get("X-Idempotent-Replay") == "true"
+    assert len(_criar_frames(env)) == 1                       # timeout não reenvia o efeito
+    assert env.store.command_row(1, "venda-idem-00000015")["status"] == "done"
+
+
+def test_sell_tfa_with_key_is_exposed_and_not_resent(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(env, {"t": "batalha", "ev": [{"k": "tfaPedir", "tipo": "sms", "ref": "abc"}]})
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(16))
+    assert a.status_code == 200 and a.json()["status"] == "tfa_requerido"
+    assert a.json()["payload"] == {"k": "tfaPedir", "tipo": "sms", "ref": "abc"}
+    b = env.post("/api/market/sell", json=SELL_BODY, headers=hk(16))
+    assert b.json() == a.json()
+    assert len(_criar_frames(env)) == 1                       # o TFA não é reenviado pelo engine
+
+
+def test_sell_protocol_drift_with_key_is_terminal_and_not_resent(env, monkeypatch):
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(env, {"t": "batalha", "ev": [{"k": "marketCriadoNovo"}]})
+    a = env.post("/api/market/sell", json=SELL_BODY, headers=hk(17))
+    b = env.post("/api/market/sell", json=SELL_BODY, headers=hk(17))
+    assert a.status_code == b.status_code == 200
+    assert a.json()["status"] == "protocol_drift"
+    assert b.json() == a.json() and b.headers.get("X-Idempotent-Replay") == "true"
+    assert len(_criar_frames(env)) == 1
+    assert env.store.command_row(1, "venda-idem-00000017")["status"] == "done"
+
+
+def test_sell_qty_must_be_one_and_sends_nothing(env):
+    before = len(_criar_frames(env))
+    r = env.post("/api/market/sell", json={**SELL_BODY, "qty": 2}, headers=hk(18))
+    assert r.status_code == 400 and r.json()["code"] == "qtd_invalida"
+    assert "qty" in r.json()["error"]
+    assert len(_criar_frames(env)) == before
+    assert env.store._db.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+
+
+def test_sell_price_below_welcome_min_is_400_and_sends_nothing(env):
+    env.conn.market.mercado_cfg = {"precoMinGold": 5, "precoMinOrb": 200}
+    before = len(_criar_frames(env))
+    r = env.post("/api/market/sell", json={**SELL_BODY, "price": 100, "currency": "orb"}, headers=hk(19))
+    assert r.status_code == 400 and r.json()["code"] == "preco_abaixo_min"
+    assert "200" in r.json()["error"]
+    assert len(_criar_frames(env)) == before                  # nenhum frame saiu
+
+    # a moeda com mínimo mais baixo passa pela validação e chega ao frame
+    env.conn.market._ws.on_send = _responder(env, FIXTURE_CRIAR["respostas"]["marketCriado"])
+    ok = env.post("/api/market/sell", json={**SELL_BODY, "price": 5, "currency": "gold", "days": 3}, headers=hk(20))
+    assert ok.status_code == 200 and ok.json()["status"] == "criado"
+
+
+def test_sell_single_flight_serializes_sells_on_one_account(env):
+    """Outra chave na mesma conta com uma venda em voo: 409 compra_em_curso, sem segundo frame."""
+    release, started = threading.Event(), threading.Event()
+
+    async def slow_criar(*_a, **_k):
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.02)
+        return {"status": "criado", "detail": "1× Shedinja Nv 100"}
+
+    env.conn.market.criar = slow_criar
+    result = {}
+
+    def first():
+        client = TestClient(env.app)          # client por thread: cada chamada tem o próprio loop
+        result["first"] = client.post("/api/market/sell", json=SELL_BODY, headers=hk(21))
+
+    t = threading.Thread(target=first)
+    t.start()
+    try:
+        assert started.wait(10), "a primeira venda não começou"
+        second = env.post("/api/market/sell", json={**SELL_BODY, "pokemon_id": 124}, headers=hk(22))
+        assert second.status_code == 409 and second.json()["code"] == "compra_em_curso"
+    finally:
+        release.set()
+        t.join(10)
+    assert result["first"].status_code == 200 and result["first"].json()["status"] == "criado"
 
 
 def _answer(conn, listings, resumo_min=50):
