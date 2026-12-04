@@ -92,7 +92,14 @@ def test_evolve_route_sends_ws_and_confirms(env, monkeypatch):  # noqa: F811
         pk["nome"] = "Charmeleon"
         conn._on_battle_events({
             "t": "batalha",
-            "ev": [{"k": "evolucao", "id": 254916023, "de": "Charmander", "nome": "Charmeleon"}],
+            "ev": [{
+                "k": "evolucao",
+                "id": 254916023,
+                "de": "Charmander",
+                "nome": "Charmeleon",
+                "pedra": "Fire Stone",
+                "level": 291,
+            }],
         })
 
     conn.hunt._ws.send = reply
@@ -106,9 +113,57 @@ def test_evolve_route_sends_ws_and_confirms(env, monkeypatch):  # noqa: F811
     assert body["fromSpeciesId"] == 4
     assert body["speciesId"] == 5
     assert body["name"] == "Charmeleon"
+    assert body["event"]["pedra"] == "Fire Stone"
+    assert body["event"]["level"] == 291
     assert conn.hunt._ws.sent == [
         {"t": "pokemon.evoluir", "pokemonId": 254916023, "alvoId": 5}
     ]
+
+
+def test_evolve_route_uses_event_when_pokemons_state_lags(env, monkeypatch):  # noqa: F811
+    """Real smoke shape: `batalha.ev` (`k == 'evolucao'`) arrives before `estado.pokemons` refreshes."""
+    c, conn, acc_id, _ = env
+    _setup_catalog(monkeypatch)
+    monkeypatch.setattr(actions_api, "EVOLVE_CONFIRM_TIMEOUT_S", 1.0)
+    conn.pedras_evolucao = dict(PEDRAS)
+    conn.estado["items"] = {"53": 2}
+    pk = {"id": 254916023, "speciesId": 4, "nome": "Charmander", "level": 291, "tipos": ["FIRE"], "slot": 0}
+    conn.estado["pokemons"] = [pk]
+    orig = conn.hunt._ws.send
+
+    async def reply(raw):
+        await orig(raw)
+        # Note: estado.pokemons intentionally NOT updated yet (still speciesId=4 / Charmander)
+        conn._on_battle_events({
+            "t": "batalha",
+            "ev": [{
+                "k": "evolucao",
+                "id": 254916023,
+                "de": "Charmander",
+                "nome": "Charmeleon",
+                "pedra": "Fire Stone",
+                "level": 291,
+            }],
+        })
+
+    conn.hunt._ws.send = reply
+    r = c.post(f"/api/accounts/{acc_id}/pokemon/evolve",
+               json={"pokemon_id": 254916023}, headers=H)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["confirmed"] is True
+    assert body["fromSpeciesId"] == 4
+    assert body["speciesId"] == 5
+    assert body["name"] == "Charmeleon"
+    assert body["event"] == {
+        "k": "evolucao",
+        "id": 254916023,
+        "de": "Charmander",
+        "nome": "Charmeleon",
+        "pedra": "Fire Stone",
+        "level": 291,
+    }
 
 
 def test_evolve_route_rejections(env, monkeypatch):  # noqa: F811

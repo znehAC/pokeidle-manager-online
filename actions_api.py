@@ -354,14 +354,21 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 ev_match = isinstance(ev, dict) and ev.get("id") == body.pokemon_id
                 sp_match = isinstance(cur, dict) and cur.get("speciesId") == target_id
                 if ev_match or sp_match:
+                    resolved_species = (
+                        cur.get("speciesId") if sp_match and isinstance(cur, dict) else target_id
+                    )
+                    resolved_name = (
+                        (cur.get("nome") if sp_match and isinstance(cur, dict) else None)
+                        or (ev.get("nome") if ev_match else None)
+                        or opt.get("name")
+                    )
                     return {
                         "ok": True,
                         "confirmed": True,
                         "pokemonId": body.pokemon_id,
                         "fromSpeciesId": before_sp,
-                        "speciesId": cur.get("speciesId") if isinstance(cur, dict) else target_id,
-                        "name": (cur.get("nome") if isinstance(cur, dict) else None)
-                                or (ev.get("nome") if ev_match else opt.get("name")),
+                        "speciesId": resolved_species,
+                        "name": resolved_name,
                         "event": ev if ev_match else None,
                     }
             return {
