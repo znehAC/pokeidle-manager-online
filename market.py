@@ -169,12 +169,22 @@ class MarketClient:
     def _pending(self) -> list[_Buy]:
         return [b for b in self._buys if not b.fut.done()]
 
+    def _pending_sells(self) -> list:
+        return [f for f in self._sells if not f.done()]
+
     def _trace(self, what: str, data) -> None:
-        """Diagnóstico: o que o servidor mandou enquanto uma compra estava no ar."""
+        """Diagnóstico: o que o servidor mandou enquanto uma compra ou venda estava no ar."""
         pend = self._pending()
+        sells = self._pending_sells()
+        if not pend and not sells:
+            return
+        parts = []
         if pend:
-            ids = ",".join(f"#{b.listing_id}" for b in pend)
-            log.info("[%s] compras no ar %s: %s %s", self.account_name, ids, what, json.dumps(data, ensure_ascii=False)[:300])
+            parts.append("compras " + ",".join(f"#{b.listing_id}" for b in pend))
+        if sells:
+            parts.append(f"vendas={len(sells)}")
+        log.info("[%s] %s no ar: %s %s", self.account_name, " + ".join(parts), what,
+                 json.dumps(data, ensure_ascii=False)[:300])
 
     def handle_frame(self, msg: dict) -> None:
         t = msg.get("t")
@@ -186,7 +196,8 @@ class MarketClient:
                 self.note_server_time(agora)
             return
         if t in ("market", "orbs"):
-            if t == "market" and self._sells:
+            if t == "market" and self._pending_sells():
+                self._trace("frame", {k: v for k, v in msg.items() if k != "estado"})
                 # criação de anúncio: o servidor confirma com `aba:"criado"` (sem id) ou recusa com chave
                 if msg.get("aba") == "criado":
                     self._settle_sell({"status": "criado", "detail": msg.get("descricao") or ""})
@@ -247,7 +258,7 @@ class MarketClient:
 
     def _handle_erro(self, msg: dict) -> None:
         code = str(msg.get("chave") or msg.get("msg") or "erro")
-        if self._sells:
+        if self._pending_sells():
             self._settle_sell_recusa(code)
             return
         self._settle(self._oldest("enviada"), {"status": "recusado", "detail": code})
@@ -269,7 +280,7 @@ class MarketClient:
         k = ev.get("k")
         if k and (str(k).startswith(("market", "mkt")) or k == "aviso"):
             self._trace("evento", ev)
-        if self._sells and any(not f.done() for f in self._sells):
+        if self._pending_sells():
             if k == "marketCriado":
                 desc = ev.get("descricao") or ""
                 self._settle_sell({"status": "criado", "detail": desc, "descricao": desc})
@@ -287,11 +298,11 @@ class MarketClient:
             if k == "marketComprado":
                 self._settle(self._match_paid(ev), {"status": "comprado", "detail": ev.get("descricao") or "",
                                                     "total": ev.get("total"), "moeda": ev.get("moeda")})
-            elif k == "aviso":
-                self._handle_aviso(str(ev.get("msg") or ""))
             elif k == "mktSorteio" and ev.get("tipo") == "fim" and ev.get("levou") is False:
                 # só cobre o caso de o servidor usar a janela do sorteio; o resultado final vem em marketComprado
                 self._settle(self._oldest("sorteio"), {"status": "perdeu_sorteio", "detail": "perdeu o sorteio"})
+        if k == "aviso" and (self._pending() or self._pending_sells()):
+            self._handle_aviso(str(ev.get("msg") or ev.get("chave") or ""))
         if k and str(k).startswith("market"):
             for cb in self.events:
                 try:
@@ -308,7 +319,7 @@ class MarketClient:
         elif msg == "market.sorteioPerdeu":
             self._settle(self._oldest("sorteio", "enviada"), {"status": "perdeu_sorteio", "detail": "perdeu o sorteio"})
         elif msg.startswith("market."):
-            if self._sells:
+            if self._pending_sells():
                 # mesma ambiguidade do frame `erro`: com venda no ar o aviso pode ser a recusa dela
                 self._settle_sell_recusa(msg)
             else:
@@ -319,6 +330,9 @@ class MarketClient:
         elif low.startswith("só restam"):
             n = re.search(r"\d+", msg)
             self._settle(self._oldest("enviada"), {"status": "indisponivel", "detail": msg, "restam": int(n.group()) if n else 0})
+        elif self._pending_sells() and msg.strip():
+            # recusa de venda enviada via `batalha.ev` (`k == "aviso"`) com texto/chave fora de `market.*`
+            self._settle_sell_recusa(msg.strip())
 
     # ------------------------------------------------------------ envio
     async def _send(self, frame: dict, urgent: bool = False) -> None:
@@ -445,9 +459,15 @@ class MarketClient:
         return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
     @staticmethod
-    def _sell_frame(pokemon_id: int, preco: int, moeda: str, dias: int, qtd: int) -> dict:
-        return {**SELL_FRAME_TEMPLATE, "pokemonId": int(pokemon_id), "qtd": int(qtd),
-                "preco": int(preco), "moeda": moeda, "dias": int(dias)}
+    def _sell_frame(pokemon_id: int | None, preco: int, moeda: str, dias: int | None, qtd: int,
+                    *, item_id: int | None = None) -> dict:
+        if item_id is not None:
+            return {**SELL_FRAME_TEMPLATE, "tipo": "item", "itemId": int(item_id),
+                    "pokemonId": None, "qtd": int(qtd), "preco": int(preco),
+                    "moeda": moeda, "dias": None}
+        return {**SELL_FRAME_TEMPLATE, "tipo": "pokemon", "itemId": None,
+                "pokemonId": int(pokemon_id), "qtd": int(qtd), "preco": int(preco),
+                "moeda": moeda, "dias": int(dias)}
 
     @staticmethod
     def _frame_drift(frame: dict) -> str | None:
@@ -460,8 +480,9 @@ class MarketClient:
             return f"frame fora do contrato: faltam {sorted(missing)}, sobram {sorted(extra)}"
         return None
 
-    async def criar(self, pokemon_id: int, preco: int, moeda: str, dias: int, qtd: int = 1) -> dict:
-        """Anuncia `qtd` unidades de um Pokémon no mercado. Resultado: {status, ...}.
+    async def criar(self, pokemon_id: int | None, preco: int, moeda: str, dias: int | None = None,
+                    qtd: int = 1, *, item_id: int | None = None) -> dict:
+        """Anuncia um Pokémon (`pokemon_id`) ou `qtd` unidades de um item (`item_id`) no mercado.
 
         status: criado (detail = descrição crua; não há id) | limite ({anuncios, max}) |
         recusado (code = chave crua) | tfa_requerido (payload cru) | timeout |
@@ -469,21 +490,33 @@ class MarketClient:
         indeterminado (erro sem id com compra em voo: reconciliar com market/mine).
         O servidor não responde com request/response: o resultado é casado por evento."""
         moeda = _moeda(moeda)
-        if not isinstance(pokemon_id, int) or isinstance(pokemon_id, bool) or pokemon_id < 1:
-            raise MarketError("pokemon_id precisa ser um inteiro positivo")
+        has_pk = pokemon_id is not None
+        has_item = item_id is not None
+        if has_pk == has_item:
+            raise MarketError("informe exclusivamente pokemon_id ou item_id")
+        if has_pk:
+            if not isinstance(pokemon_id, int) or isinstance(pokemon_id, bool) or pokemon_id < 1:
+                raise MarketError("pokemon_id precisa ser um inteiro positivo")
+        else:
+            if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id < 1:
+                raise MarketError("item_id precisa ser um inteiro positivo")
         if not isinstance(qtd, int) or isinstance(qtd, bool) or not isinstance(preco, int) or isinstance(preco, bool):
             raise MarketError("quantidade e preço precisam ser inteiros")
         if qtd < 1 or preco < 1:
             raise MarketError("quantidade e preço precisam ser positivos")
-        if qtd != 1:      # tipo pokemon é instância única: `qtd>1` é campo inventado
-            raise MarketValidationError("qtd_invalida", "o anúncio de pokémon é de 1 unidade (qtd precisa ser 1)")
-        dias = self._dias_validos(dias)
+        if has_pk:
+            if qtd != 1:      # tipo pokemon é instância única: `qtd>1` é campo inventado
+                raise MarketValidationError("qtd_invalida", "o anúncio de pokémon é de 1 unidade (qtd precisa ser 1)")
+            dias = self._dias_validos(dias)
+        else:
+            if dias is not None:
+                raise MarketError("dias deve ser None para anúncio de item")
         preco_min = self._preco_min(moeda)
         if preco_min is not None and preco < preco_min:
             raise MarketValidationError("preco_abaixo_min",
                                         f"preço abaixo do mínimo do mercado ({preco_min} {moeda})")
         # o frame é montado do template e conferido ANTES de qualquer estado: drift não envia nada
-        frame = self._sell_frame(pokemon_id, preco, moeda, dias, qtd)
+        frame = self._sell_frame(pokemon_id, preco, moeda, dias, qtd, item_id=item_id)
         drift = self._frame_drift(frame)
         if drift:
             log.error("[%s] protocol drift no anúncio: %s; nenhum frame enviado", self.account_name, drift)
@@ -492,8 +525,12 @@ class MarketClient:
         self._sells.append(fut)
         try:
             await self._send(frame, urgent=True)
-            log.info("[%s] anúncio enviado (pokemon %s ×%s a %s %s, %s dias)",
-                     self.account_name, pokemon_id, qtd, preco, moeda, dias)
+            if has_item:
+                log.info("[%s] anúncio enviado (item %s ×%s a %s %s)",
+                         self.account_name, item_id, qtd, preco, moeda)
+            else:
+                log.info("[%s] anúncio enviado (pokemon %s ×%s a %s %s, %s dias)",
+                         self.account_name, pokemon_id, qtd, preco, moeda, dias)
             return await asyncio.wait_for(asyncio.shield(fut), BUY_TIMEOUT_S)
         except TimeoutError:
             return {"status": "timeout", "detail": "sem resposta do servidor"}

@@ -1037,3 +1037,147 @@ def test_stats_routes_use_site_and_fall_back_to_local(env, monkeypatch):
     assert env.get("/api/market/stats?moeda=gold&period=24h", headers=H).json()["hubDown"] is False
     d = env.get("/api/market/stats/detail?kind=item&name=Earth%20Stone&period=7d", headers=H).json()
     assert d["source"] == "local"
+
+
+# ------------------------------------------------------------------ Hotfix 2 Parte A: aviso + sell de itens
+def test_criar_aviso_market_key_without_buy_resolves_recusado_not_timeout(monkeypatch):
+    """Causa raiz do market_timeout: `k == 'aviso'` com só venda em voo (sem compra) deve encerrar como recusado."""
+    monkeypatch.setattr("market.BUY_TIMEOUT_S", 0.1)
+
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "batalha", "ev": [{"k": "aviso", "msg": "market.semTaxaAnuncio"}]})
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r == {"status": "recusado", "code": "market.semTaxaAnuncio", "detail": "market.semTaxaAnuncio"}
+        assert mc._sells == []
+
+    run(go())
+
+
+def test_criar_aviso_non_market_text_without_buy_resolves_recusado(monkeypatch):
+    """Recusa em texto/chave fora de `market.*` via `batalha.ev` `aviso` não pode ser descartada até dar timeout."""
+    monkeypatch.setattr("market.BUY_TIMEOUT_S", 0.1)
+
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "batalha", "ev": [{"k": "aviso", "msg": "Você não pode anunciar este item agora"}]})
+        r = await mc.criar(123, 100, "orb", 3)
+        assert r == {
+            "status": "recusado",
+            "code": "Você não pode anunciar este item agora",
+            "detail": "Você não pode anunciar este item agora",
+        }
+        assert mc._sells == []
+
+    run(go())
+
+
+def test_criar_aviso_with_buy_in_flight_preserves_buy_behavior():
+    """Com compra e venda no ar: `market.sorteio` só atualiza a compra; `market.semSaldo` marca venda indeterminado e preserva compra."""
+    async def go():
+        mc = _criar_client()
+        sell = asyncio.create_task(mc.criar(123, 100, "orb", 3))
+        buy = asyncio.create_task(mc.comprar(7, 1, 10, "gold"))
+        await asyncio.sleep(0.01)
+
+        mc.handle_frame({"t": "batalha", "ev": [{"k": "aviso", "msg": "market.sorteio"}]})
+        assert not sell.done()
+        assert mc._buys[0].state == "sorteio"
+
+        mc.handle_frame({"t": "batalha", "ev": [{"k": "aviso", "msg": "market.semSaldo"}]})
+        r_sell = await sell
+        assert r_sell["status"] == "indeterminado"
+        assert not buy.done()
+
+        mc.handle_frame({"t": "batalha", "ev": [{"k": "marketComprado", "descricao": "1× Item", "total": 10, "moeda": "gold"}]})
+        r_buy = await buy
+        assert r_buy["status"] == "comprado"
+
+    run(go())
+
+
+def test_trace_logs_frames_when_sell_is_in_flight(caplog, monkeypatch):
+    """_trace deve registrar eventos/erros no journal quando houver venda em voo (mesmo sem compra)."""
+    monkeypatch.setattr("market.BUY_TIMEOUT_S", 0.1)
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "batalha", "ev": [{"k": "aviso", "msg": "market.semTaxaAnuncio"}]})
+        with caplog.at_level("INFO", logger="market"):
+            await mc.criar(123, 100, "orb", 3)
+        assert any("market.semTaxaAnuncio" in rec.getMessage() for rec in caplog.records)
+
+    run(go())
+
+
+def test_criar_item_frame_and_local_validation():
+    """Anúncio de item envia `tipo: 'item'`, `itemId`, `pokemonId: None`, `dias: None` no shape exato do contrato."""
+    async def go():
+        mc = _criar_client()
+        mc._ws.on_send = lambda m: asyncio.get_running_loop().call_soon(
+            mc.handle_frame, {"t": "batalha", "ev": [{"k": "marketCriado", "descricao": "5× Rare Token"}]})
+        res = await mc.criar(None, 500, "gold", None, qtd=5, item_id=42)
+        expected = {
+            "t": "market.criar",
+            "tipo": "item",
+            "itemId": 42,
+            "pokemonId": None,
+            "casaId": None,
+            "bicicletaId": None,
+            "qtd": 5,
+            "preco": 500,
+            "moeda": "gold",
+            "dias": None,
+        }
+        assert mc._ws.sent[0] == expected
+        assert list(mc._ws.sent[0]) == list(market.SELL_FRAME_TEMPLATE)
+        assert res["status"] == "criado"
+
+        with pytest.raises(MarketError):
+            await mc.criar(None, 500, "gold", 3, qtd=5, item_id=42)      # item não aceita dias
+        with pytest.raises(MarketError):
+            await mc.criar(123, 500, "gold", 3, qtd=1, item_id=42)       # ambos
+        with pytest.raises(MarketError):
+            await mc.criar(None, 500, "gold", None, qtd=1, item_id=None) # nenhum
+        with pytest.raises(MarketError):
+            await mc.criar(None, 500, "gold", None, qtd=1, item_id=True) # bool
+
+    run(go())
+
+
+def test_sell_api_item_multiple_lots_and_validation(env, monkeypatch):
+    """POST /api/market/sell aceita item_id + qty>=1, permite múltiplos lotes do mesmo item e rejeita payloads inválidos."""
+    monkeypatch.setattr("market.MIN_GAP_S", 0)
+    env.conn.market._ws.on_send = _responder(
+        env, {"t": "batalha", "ev": [{"k": "marketCriado", "descricao": "5× Rare Token"}]})
+
+    item_body = {"account_id": 1, "item_id": 42, "qty": 5, "price": 500, "currency": "gold"}
+    r1 = env.post("/api/market/sell", json=item_body, headers=hk(30))
+    r2 = env.post("/api/market/sell", json={**item_body, "qty": 3, "price": 550}, headers=hk(31))
+    assert r1.status_code == 200 and r1.json()["status"] == "criado"
+    assert r2.status_code == 200 and r2.json()["status"] == "criado"
+    frames = _criar_frames(env)
+    assert len(frames) == 2
+    assert frames[0]["tipo"] == "item" and frames[0]["itemId"] == 42 and frames[0]["qtd"] == 5 and frames[0]["dias"] is None
+    assert frames[1]["tipo"] == "item" and frames[1]["itemId"] == 42 and frames[1]["qtd"] == 3 and frames[1]["dias"] is None
+    logs = env.store.market_log(5)
+    assert any("item 42 ×5" in entry["text"] for entry in logs)
+
+    # Validações de SellIn (422)
+    invalid_bodies = [
+        {"account_id": 1, "pokemon_id": 123, "item_id": 42, "price": 100, "currency": "gold", "days": 3},  # ambos
+        {"account_id": 1, "price": 100, "currency": "gold"},                                                # nenhum
+        {"account_id": 1, "item_id": 0, "qty": 1, "price": 100, "currency": "gold"},                        # item_id <= 0
+        {"account_id": 1, "item_id": True, "qty": 1, "price": 100, "currency": "gold"},                     # bool
+        {"account_id": 1, "pokemon_id": True, "price": 100, "currency": "gold", "days": 3},                 # bool
+        {"account_id": 1, "item_id": 42, "qty": True, "price": 100, "currency": "gold"},                    # bool qty
+        {"account_id": 1, "item_id": 42, "qty": 0, "price": 100, "currency": "gold"},                       # qty <= 0
+        {"account_id": 1, "item_id": 42, "qty": 2, "price": 100, "currency": "gold", "days": 3},            # item com days
+        {"account_id": 1, "pokemon_id": 123, "price": 100, "currency": "gold"},                             # pokemon sem days
+        {"account_id": 1, "pokemon_id": 123, "price": 100, "currency": "gold", "days": True},               # bool days
+    ]
+    for bad in invalid_bodies:
+        resp = env.post("/api/market/sell", json=bad, headers=hk(32))
+        assert resp.status_code == 422, f"esperava 422 para {bad}, veio {resp.status_code}: {resp.text}"

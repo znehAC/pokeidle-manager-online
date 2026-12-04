@@ -97,11 +97,33 @@ class BuyIn(BaseModel):
 
 class SellIn(BaseModel):
     account_id: int = Field(ge=1)
-    pokemon_id: int = Field(ge=1)
+    pokemon_id: int | None = Field(None, ge=1)
+    item_id: int | None = Field(None, ge=1)
     price: int = Field(ge=1)
     currency: Literal["orb", "gold"]
-    days: int = Field(ge=1)           # a faixa real (diasMin..diasMax) é a do welcome; valida em MarketClient.criar
-    qty: int = Field(1, ge=1)         # pokemon é instância única: a rota só aceita 1
+    days: int | None = Field(None, ge=1)   # obrigatório p/ pokémon (faixa validada em MarketClient.criar); None p/ item
+    qty: int = Field(1, ge=1)              # pokemon exige 1 (400 qtd_invalida na rota); item aceita >= 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_bools(cls, data):
+        if isinstance(data, dict):
+            for field in ("account_id", "pokemon_id", "item_id", "price", "days", "qty"):
+                if isinstance(data.get(field), bool):
+                    raise ValueError(f"{field} não pode ser booleano")
+        return data
+
+    @model_validator(mode="after")
+    def _check_target(self):
+        has_pk = self.pokemon_id is not None
+        has_item = self.item_id is not None
+        if has_pk == has_item:
+            raise ValueError("informe exclusivamente pokemon_id ou item_id")
+        if has_pk and self.days is None:
+            raise ValueError("days é obrigatório para anúncio de pokémon")
+        if has_item and self.days is not None:
+            raise ValueError("days deve ser omitido (None) para anúncio de item")
+        return self
 
 
 def register_market_routes(app: FastAPI, manager: "AccountManager", store: "Store", auth: Auth) -> MarketService:
@@ -464,7 +486,7 @@ def register_market_routes(app: FastAPI, manager: "AccountManager", store: "Stor
         `compra_em_curso`, sem enviar frame. `pokemon` é instância única: `qty` != 1 é 400 local."""
         if (r := guard(request, tok)):
             return r
-        if body.qty != 1:      # valida antes de reservar a chave: nada vai ao socket
+        if body.pokemon_id is not None and body.qty != 1:      # valida antes de reservar a chave: nada vai ao socket
             return JSONResponse({"error": "o anúncio de pokémon é de 1 unidade (qty precisa ser 1)",
                                  "code": "qtd_invalida"}, status_code=400)
 
@@ -473,15 +495,20 @@ def register_market_routes(app: FastAPI, manager: "AccountManager", store: "Stor
             if c is None:
                 return JSONResponse({"error": "a conta escolhida está offline"}, status_code=409)
             try:
-                res = await c.market.criar(body.pokemon_id, body.price, body.currency, body.days, qtd=body.qty)
+                res = await c.market.criar(body.pokemon_id, body.price, body.currency, body.days,
+                                           qtd=body.qty, item_id=body.item_id)
             except MarketValidationError as e:
                 # recusa local tipada (ex.: preço abaixo do mínimo do welcome): nenhum frame saiu
                 return JSONResponse({"error": str(e), "code": e.code}, status_code=400)
             except MarketError as e:
                 return fail(e)
-            store.add_market_log(body.account_id, None, res["status"],
-                                 f"anúncio manual: pokemon {body.pokemon_id} ×{body.qty} a {body.price} "
-                                 f"({body.currency}, {body.days}d): {res['status']}")
+            if body.item_id is not None:
+                desc_log = (f"anúncio manual: item {body.item_id} ×{body.qty} a {body.price} "
+                            f"({body.currency}): {res['status']}")
+            else:
+                desc_log = (f"anúncio manual: pokemon {body.pokemon_id} ×{body.qty} a {body.price} "
+                            f"({body.currency}, {body.days}d): {res['status']}")
+            store.add_market_log(body.account_id, None, res["status"], desc_log)
             return res
 
         # Dinheiro (taxa diária): exige X-Idempotency-Key; recusa/timeout/tfa/drift ficam gravados
