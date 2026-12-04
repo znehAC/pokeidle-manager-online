@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 import idempotency
 import pvp_power as pw
 from actions_api import load_catalog
+from evolution import evolution_info
 from pokemon_calc import calculadora
 from sprite_outfit import look_of
 
@@ -42,7 +43,7 @@ def _iv_total(pk: dict) -> int:
     return sum(v for v in (pk.get("ivs") or {}).values() if isinstance(v, (int, float)))
 
 
-def roster_row(pk: dict, esp: dict | None, in_team: bool) -> dict:
+def roster_row(pk: dict, esp: dict | None, in_team: bool, evo: dict | None = None) -> dict:
     types = pk.get("tipos") or [t for t in ((esp or {}).get("type1"), (esp or {}).get("type2")) if t]
     return {
         "id": pk.get("id"), "speciesId": pk.get("speciesId"), "name": pk.get("nome"), "level": pk.get("level") or 1,
@@ -51,6 +52,8 @@ def roster_row(pk: dict, esp: dict | None, in_team: bool) -> dict:
         "quality": pk.get("quality"), "potency": pk.get("potencia"), "grade": pk.get("nota"), "ivTotal": _iv_total(pk),
         "range": pw.species_range(esp), "hunting": pk.get("slot") is not None, "inTeam": in_team,
         "refined": bool(pk.get("refino")),
+        "canEvolve": bool(evo and evo.get("canEvolve")),
+        "evolution": evo,
     }
 
 
@@ -160,7 +163,14 @@ def register_pvp_team_routes(app: FastAPI, manager: "AccountManager", auth: "Aut
                 continue
             if q and q not in str(pk.get("nome") or "").lower() and not any(q in t.lower() for t in types):
                 continue
-            rows.append(roster_row(pk, species.get(pk.get("speciesId")), pk.get("id") in team))
+            evo = evolution_info(
+                pk, species,
+                items=c.estado.get("items"),
+                pedras_evolucao=c.pedras_evolucao,
+                shiny_stone=c.shiny_stone,
+                shiny_looks=c.shiny_looks,
+            )
+            rows.append(roster_row(pk, species.get(pk.get("speciesId")), pk.get("id") in team, evo=evo))
         rows.sort(key=SORTS.get(ord, SORTS["poder"]), reverse=True)
         limit = max(1, min(ROSTER_MAX, limit))
         offset = max(0, offset)

@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 import idempotency
 from auth import Auth
 from connection import AccountConnection
+from evolution import evolution_info
 from game_data import BALL_NAMES
 from shop import BUYABLE_BALL_IDS, KNOWN_POTION_IDS
 from store import Store
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 SITE = "https://pokeidle.io"
 HUNT_CONFIRM_TIMEOUT_S = 6.0   # o jogo confirma a troca com batalha.ev[].k == "hunt"
 PASS_CLAIM_TIMEOUT_S = 6.0      # o jogo confirma o resgate do passe com {"t": "passe", "resgate": ...}
+EVOLVE_CONFIRM_TIMEOUT_S = 6.0  # o jogo confirma com batalha.ev[].k == "evolucao" ou update de speciesId
 # Loja em diamante: allow-list fechada (só o que foi aprovado) e confirmação pelo `estado` que o servidor manda.
 LOJA_BUY_ALLOW = frozenset({"vip30", "atrasados"})
 LOJA_BUY_TIMEOUT_S = 15.0
@@ -39,6 +41,11 @@ class HuntIn(BaseModel):
 
 class OutlandTierIn(BaseModel):
     tier: int
+
+
+class EvolveIn(BaseModel):
+    pokemon_id: int = Field(ge=1)
+    target_species_id: int | None = Field(None, ge=1)
 
 
 class EquipIn(BaseModel):
@@ -280,6 +287,92 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 if conn.pass_claim_seq != seq:
                     return {"ok": True, "confirmed": True, "claim": conn.pass_claim}
             return {"ok": True, "confirmed": False, "claim": None}
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
+
+    @app.post("/api/accounts/{acc_id}/pokemon/evolve")
+    async def evolve_pokemon(acc_id: int, body: EvolveIn, request: Request,
+                             tok: str | None = Query(None, alias="token")):
+        """Evolui um Pokémon da conta (`pokemon.evoluir`, sem gasto de 💎/dinheiro)."""
+        if (r := guard(request, tok)):
+            return r
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse({"error": "conta não encontrada ou desligada"}, status_code=404)
+            if not conn.can_send:
+                return JSONResponse({"error": "A conta está offline."}, status_code=409)
+            pokemons = conn.estado.get("pokemons") or []
+            pk = next((p for p in pokemons if isinstance(p, dict) and p.get("id") == body.pokemon_id), None)
+            if pk is None:
+                return JSONResponse({"error": "Pokémon não encontrado nesta conta."}, status_code=404)
+            cat = await load_catalog()
+            if cat is None:
+                return JSONResponse({"error": "não consegui carregar o catálogo de espécies"}, status_code=502)
+            evo = evolution_info(
+                pk, cat["full"],
+                items=conn.estado.get("items"),
+                pedras_evolucao=conn.pedras_evolucao,
+                shiny_stone=conn.shiny_stone,
+                shiny_looks=conn.shiny_looks,
+            )
+            if evo is None or not evo["options"]:
+                return JSONResponse({"error": "Este Pokémon não possui evolução disponível."}, status_code=400)
+            options = evo["options"]
+            if body.target_species_id is not None:
+                opt = next((o for o in options if o["speciesId"] == body.target_species_id), None)
+                if opt is None:
+                    return JSONResponse({"error": "Espécie de destino inválida para este Pokémon."}, status_code=400)
+            elif len(options) == 1:
+                opt = options[0]
+            else:
+                return JSONResponse(
+                    {"error": "Evolução ramificada exige target_species_id explícito."},
+                    status_code=400,
+                )
+            if not opt["hasArt"]:
+                return JSONResponse({"error": "Espécie de destino sem arte jogável."}, status_code=400)
+            if not opt["hasShinyArt"]:
+                return JSONResponse({"error": "Espécie de destino sem arte shiny."}, status_code=400)
+            if not opt["hasLevel"]:
+                return JSONResponse({"error": f"Nível insuficiente: requer nível {opt['level']}."}, status_code=400)
+            if not opt["hasStone"]:
+                stone_label = opt.get("stoneName") or f"item {opt.get('stoneItemId')}"
+                return JSONResponse({"error": f"Pedra de evolução insuficiente: {stone_label}."}, status_code=400)
+
+            before_sp = pk.get("speciesId")
+            target_id = int(opt["speciesId"])
+            seq = conn.evo_seq
+            await conn.evolve_pokemon(body.pokemon_id, target_id)
+            steps = max(1, int(EVOLVE_CONFIRM_TIMEOUT_S / 0.25))
+            for _ in range(steps):
+                await asyncio.sleep(0.25)
+                cur = next((p for p in (conn.estado.get("pokemons") or [])
+                            if isinstance(p, dict) and p.get("id") == body.pokemon_id), None)
+                ev = conn.evo_result if conn.evo_seq != seq else None
+                ev_match = isinstance(ev, dict) and ev.get("id") == body.pokemon_id
+                sp_match = isinstance(cur, dict) and cur.get("speciesId") == target_id
+                if ev_match or sp_match:
+                    return {
+                        "ok": True,
+                        "confirmed": True,
+                        "pokemonId": body.pokemon_id,
+                        "fromSpeciesId": before_sp,
+                        "speciesId": cur.get("speciesId") if isinstance(cur, dict) else target_id,
+                        "name": (cur.get("nome") if isinstance(cur, dict) else None)
+                                or (ev.get("nome") if ev_match else opt.get("name")),
+                        "event": ev if ev_match else None,
+                    }
+            return {
+                "ok": True,
+                "confirmed": False,
+                "pokemonId": body.pokemon_id,
+                "fromSpeciesId": before_sp,
+                "speciesId": before_sp,
+                "name": pk.get("nome"),
+                "event": None,
+            }
 
         return await idempotency.execute(request, store, acc_id, _run, required=False)
 

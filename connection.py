@@ -332,6 +332,12 @@ class AccountConnection:
         self._rare_last: dict[int, int] | None = None   # baseline dos itens raros do servidor (ids >= 70000)
         self.pass_claim: dict | None = None        # último resgate do passe (resposta do jogo)
         self.pass_claim_seq = 0
+        self.evo_result: dict | None = None        # última evolução confirmada (batalha.ev k=evolucao)
+        self.evo_seq = 0
+        self.tipos_boost: list = []                # welcome.tiposBoost
+        self.pedras_evolucao: dict = {}            # welcome.pedrasEvolucao
+        self.shiny_stone: dict | None = None       # welcome.shinyStone
+        self.shiny_looks: dict = {}                # welcome.shinyLooks
         self.outland_tiers: list[dict] = normalize_tiers(None)   # welcome.outlandTiers (nível de cada tier de Outland)
         self.itens_nossos: dict[int, dict] = {}   # welcome.itensNossos: itens só do servidor (nome/ícone)
         self.session_started: float | None = None  # epoch do 1º ONLINE deste processo
@@ -544,6 +550,18 @@ class AccountConnection:
         log.info("[%s] bosses: %d no catálogo, %d com arena", self.acc.name, len(self.boss_catalog), len(self.boss_playable))
         m = welcome.get("mercado")  # catálogo da vitrine + limites (preço mínimo, espera de compra)
         self.mercado_cfg = m if isinstance(m, dict) else {}
+        tb = welcome.get("tiposBoost")
+        if isinstance(tb, list):
+            self.tipos_boost = list(tb)
+        pe = welcome.get("pedrasEvolucao")
+        if isinstance(pe, dict):
+            self.pedras_evolucao = dict(pe)
+        ss = welcome.get("shinyStone")
+        if isinstance(ss, dict):
+            self.shiny_stone = dict(ss)
+        sl = welcome.get("shinyLooks")
+        if isinstance(sl, dict):
+            self.shiny_looks = dict(sl)
         self._reset_lives_frames()
         self.note_lives_links(welcome)
 
@@ -745,6 +763,8 @@ class AccountConnection:
                     continue
                 if msg.get("t") == "passe":
                     self._on_pass(msg)
+                if msg.get("t") == "batalha":
+                    self._on_battle_events(msg)
                 if self.on_chat and str(msg.get("t", "")).startswith("chat"):
                     self.on_chat(self, msg)
                 self._track_shinies(msg)
@@ -814,6 +834,30 @@ class AccountConnection:
             raise RuntimeError("conta offline")
         await self.hunt._ws.send(json.dumps({"t": "passe.resgatar"}))
         log.info("[%s] passe.resgatar enviado", self.acc.name)
+
+    def _on_battle_events(self, msg: dict) -> None:
+        for ev in msg.get("ev") or []:
+            if not isinstance(ev, dict):
+                continue
+            k = ev.get("k")
+            if k == "evolucao":
+                self.evo_result = dict(ev)
+                self.evo_seq += 1
+                log.info("[%s] evolucao confirmada: id=%s %s -> %s",
+                         self.acc.name, ev.get("id"), ev.get("de"), ev.get("nome"))
+            elif k == "evento":
+                self.estado["evento"] = ev.get("evento") if isinstance(ev.get("evento"), dict) else None
+
+    async def evolve_pokemon(self, pokemon_id: int, target_species_id: int) -> None:
+        if not self.can_send:
+            raise RuntimeError("conta offline")
+        await self.hunt._ws.send(json.dumps({
+            "t": "pokemon.evoluir",
+            "pokemonId": int(pokemon_id),
+            "alvoId": int(target_species_id),
+        }))
+        log.info("[%s] pokemon.evoluir enviado: pokemonId=%s alvoId=%s",
+                 self.acc.name, pokemon_id, target_species_id)
 
     def outland_tier(self) -> dict:
         """O tier de Outland em vigor nesta conta (o escolhido, limitado pelo nível do treinador)."""

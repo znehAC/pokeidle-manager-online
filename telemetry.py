@@ -206,6 +206,24 @@ def _loja_public(est: dict) -> dict | None:
     }
 
 
+def _raid_bonus_public(c: "AccountConnection") -> dict | None:
+    """Bônus de Raid: junta o bônus ativo em `estado.bonusXp.partes` e a tabela de `boss.raid.bonus`."""
+    active = None
+    bx = c.estado.get("bonusXp")
+    if isinstance(bx, dict):
+        for parte in (bx.get("partes") or []):
+            if isinstance(parte, dict) and parte.get("id") == "raid":
+                active = dict(parte)
+                break
+    raid = c.boss.raid if isinstance(c.boss.raid, dict) else None
+    bonus = raid.get("bonus") if isinstance(raid, dict) and isinstance(raid.get("bonus"), dict) else None
+    if active is None and bonus is None:
+        return None
+    if active is not None and bonus is not None:
+        return {**bonus, "active": active}
+    return active if active is not None else dict(bonus)
+
+
 def account_snapshot(c: "AccountConnection") -> dict:
     from inventory import POTION_NAMES  # evita ciclo em import-time
 
@@ -272,6 +290,10 @@ def account_snapshot(c: "AccountConnection") -> dict:
             "items": item_rows(c),
             "pokedexSpecies": inv.pokedex_species_count(),
         },
+        "evento": dict(est["evento"]) if isinstance(est.get("evento"), dict) else None,
+        "guildBonusPct": est.get("guildBonusPct") or 0,
+        "tiposBoost": list(c.tipos_boost),
+        "raidBonus": _raid_bonus_public(c),
     }
     loja = _loja_public(est)
     if loja is not None:
