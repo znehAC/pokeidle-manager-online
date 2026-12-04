@@ -45,7 +45,7 @@ class EnterIn(BaseModel):
 
 class AutoIn(BaseModel):
     on: bool
-    key: str
+    key: str = ""
 
 
 class ReviveIn(BaseModel):
@@ -248,9 +248,13 @@ def register_boss_routes(app: FastAPI, manager: "AccountManager", store: "Store"
             c, err = _conn(acc_id)
             if err:
                 return err
-            if not any(b.get("key") == body.key for b in c.boss_playable):
-                return JSONResponse({"error": REASONS["unknown"], "code": "unknown"}, status_code=409)
-            await c.boss.set_auto(body.on, body.key)
+            key = body.key
+            if body.on or key:
+                if not any(b.get("key") == key for b in c.boss_playable):
+                    return JSONResponse({"error": REASONS["unknown"], "code": "unknown"}, status_code=409)
+            else:
+                key = c.boss.auto_key or (c.boss.arena or {}).get("key") or ""
+            await c.boss.set_auto(body.on, key)
             return {"ok": True}
 
         return await idempotency.execute(request, store, acc_id, _run, required=False)

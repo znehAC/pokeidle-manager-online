@@ -224,6 +224,70 @@ def _raid_bonus_public(c: "AccountConnection") -> dict | None:
     return active if active is not None else dict(bonus)
 
 
+def _pvp_public(c: "AccountConnection", lvl: int) -> dict:
+    pv = c.pvp
+    r = pv.rank if isinstance(pv.rank, dict) else {}
+    vitorias = r.get("vitorias")
+    derrotas = r.get("derrotas")
+    partidas = r.get("partidas")
+    if (partidas is None
+            and isinstance(vitorias, (int, float)) and not isinstance(vitorias, bool)
+            and isinstance(derrotas, (int, float)) and not isinstance(derrotas, bool)):
+        partidas = int(vitorias) + int(derrotas)
+    blocker = pv.blocker(lvl) if c.can_send else "offline"
+    return {
+        "auto": bool(pv.auto),
+        "nativeAuto": bool(pv.native_auto),
+        "blocker": blocker,
+        "teamIds": list(pv.team),
+        "queueOn": bool((pv.queue or {}).get("na")),
+        "rank": {
+            "pontos": r.get("pontos"),
+            "tierId": r.get("tierId"),
+            "vitorias": vitorias,
+            "derrotas": derrotas,
+            "partidas": partidas,
+        },
+    }
+
+
+def _boss_public(c: "AccountConnection") -> dict:
+    bm = c.boss
+    arena = bm.arena
+    r = bm.raid if isinstance(bm.raid, dict) else None
+    if r is not None:
+        ed = r.get("edicao") if isinstance(r.get("edicao"), dict) else {}
+        eu = r.get("eu") if isinstance(r.get("eu"), dict) else {}
+        raid = {
+            "edicaoId": ed.get("id"),
+            "fase": ed.get("fase"),
+            "inscricoesAte": ed.get("inscricoesAte"),
+            "inscrito": bool(eu.get("inscrito")),
+            "equipeIds": list(eu.get("equipeIds") or []),
+        }
+    else:
+        raid = None
+    return {
+        "auto": bool(bm.auto),
+        "autoKey": bm.auto_key,
+        "arena": {"key": arena.get("key"), "name": arena.get("nome") or arena.get("name")} if arena else None,
+        "revives": bm.stock(205),
+        "buyRevive": bool(bm.buy_revive),
+        "wins": bm.victories(),
+        "raid": raid,
+    }
+
+
+def _extras_public(est: dict) -> dict:
+    return {
+        "ginasios": est.get("ginasios"),
+        "ginasiosPodio": est.get("ginasiosPodio"),
+        "chocadeira": est.get("chocadeira"),
+        "safari": est.get("safari"),
+        "topCatch": est.get("topCatch"),
+    }
+
+
 def account_snapshot(c: "AccountConnection") -> dict:
     from inventory import POTION_NAMES  # evita ciclo em import-time
 
@@ -294,6 +358,9 @@ def account_snapshot(c: "AccountConnection") -> dict:
         "guildBonusPct": est.get("guildBonusPct") or 0,
         "tiposBoost": list(c.tipos_boost),
         "raidBonus": _raid_bonus_public(c),
+        "pvp": _pvp_public(c, int(est.get("level") or 0)),
+        "boss": _boss_public(c),
+        "extras": _extras_public(est),
     }
     loja = _loja_public(est)
     if loja is not None:

@@ -157,19 +157,35 @@ async def load_catalog() -> dict | None:
         return _catalog or None
     full = merge_creatures(parts, lab)
     _catalog.update(exp=time.time() + CATALOG_TTL_S, compact=compact_creatures({"creatures": full}),
+                    detail=compact_creatures({"creatures": full}, detail=True),
                     full={int(c["pokeId"]): c for c in full})
     return _catalog
 
 
-def compact_creatures(raw: dict) -> dict:
-    """creatures.json do jogo -> {pokeId: {n: nome, t: [tipos], l: [nomes de loot], lk: looktype}} (leve para o navegador)."""
+def compact_creatures(raw: dict, *, detail: bool = False) -> dict:
+    """creatures.json do jogo -> {pokeId: {n: nome, t: [tipos], l: [nomes de loot], lk: looktype}} (leve para o navegador).
+    Com `detail=True`, acrescenta `xp`, `npc` e `loot` detalhado (`[{n, c, min, max}]`)."""
     out: dict[str, dict] = {}
     for c in raw.get("creatures", []):
         if not isinstance(c, dict) or c.get("pokeId") is None:
             continue
         types = [t for t in (c.get("type1"), c.get("type2")) if t]
-        loot = [l.get("name") for l in c.get("loot") or [] if isinstance(l, dict) and l.get("name")]
-        out[str(c["pokeId"])] = {"n": c.get("name"), "t": types, "l": loot, "lk": c.get("looktype")}
+        raw_loot = [l for l in c.get("loot") or [] if isinstance(l, dict) and l.get("name")]
+        loot = [l.get("name") for l in raw_loot]
+        row = {"n": c.get("name"), "t": types, "l": loot, "lk": c.get("looktype")}
+        if detail:
+            row["xp"] = c.get("experience")
+            row["npc"] = c.get("priceNpc")
+            row["loot"] = [
+                {
+                    "n": l["name"],
+                    "c": l.get("chance", 0),
+                    "min": l.get("minCount", 1),
+                    "max": l.get("maxCount", 1),
+                }
+                for l in raw_loot
+            ]
+        out[str(c["pokeId"])] = row
     return out
 
 
@@ -195,13 +211,18 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 "outland": {"tiers": pick.outland_tiers, "tier": pick.outland_tier()["tier"]}}
 
     @app.get("/api/creatures")
-    async def creatures(request: Request, tok: str | None = Query(None, alias="token")):
+    async def creatures(request: Request, tok: str | None = Query(None, alias="token"), detail: bool = False):
         """creatures.json do jogo (tipos e loot), com cache de 1h: o site não envia CORS."""
         if (r := guard(request, tok)):
             return r
         cat = await load_catalog()
         if cat is None:
             return JSONResponse({"error": "não consegui baixar os dados do jogo"}, status_code=502)
+        if detail:
+            payload = cat.get("detail")
+            if payload is None:
+                payload = compact_creatures({"creatures": list((cat.get("full") or {}).values())}, detail=True)
+            return JSONResponse(payload, headers={"Cache-Control": "max-age=3600"})
         return JSONResponse(cat["compact"], headers={"Cache-Control": "max-age=3600"})
 
     @app.post("/api/accounts/{acc_id}/hunt")
