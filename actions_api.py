@@ -13,11 +13,11 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 import idempotency
 from auth import Auth
-from connection import AccountConnection
+from connection import HATCHERY_CONFIRM_TIMEOUT_S, HATCHERY_EGG_ITEMS, AccountConnection
 from evolution import evolution_info
 from game_data import BALL_NAMES
 from shop import BUYABLE_BALL_IDS, KNOWN_POTION_IDS
@@ -46,6 +46,11 @@ class OutlandTierIn(BaseModel):
 class EvolveIn(BaseModel):
     pokemon_id: int = Field(ge=1)
     target_species_id: int | None = Field(None, ge=1)
+
+
+class HatcheryPlaceIn(BaseModel):
+    slot: StrictInt = Field(ge=0, le=5)
+    ovo: Literal["p2", "p3", "p4", "shiny"]
 
 
 class EquipIn(BaseModel):
@@ -400,6 +405,88 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 "speciesId": before_sp,
                 "name": pk.get("nome"),
                 "event": None,
+            }
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
+
+    @app.post("/api/accounts/{acc_id}/hatchery/place")
+    async def place_hatchery_egg(acc_id: int, body: HatcheryPlaceIn, request: Request,
+                                 tok: str | None = Query(None, alias="token")):
+        """Incuba um Mystery Egg em slot já liberado da chocadeira (`chocadeira.colocar`, custo 0)."""
+        if (r := guard(request, tok)):
+            return r
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse(
+                    {"error": "conta não encontrada ou desligada", "code": "account_not_found"},
+                    status_code=404,
+                )
+            if not conn.can_send:
+                return JSONResponse(
+                    {"error": "A conta está offline.", "code": "account_offline"},
+                    status_code=409,
+                )
+            choc = conn.estado.get("chocadeira")
+            if not isinstance(choc, dict):
+                return JSONResponse(
+                    {"error": "Estado da chocadeira indisponível para esta conta.", "code": "chocadeira_unavailable"},
+                    status_code=409,
+                )
+            total = choc.get("total")
+            ovos = choc.get("ovos")
+            if isinstance(total, bool) or not isinstance(total, int) or total < 1 or not isinstance(ovos, list):
+                return JSONResponse(
+                    {"error": "Estado da chocadeira inválido para esta conta.", "code": "chocadeira_unavailable"},
+                    status_code=409,
+                )
+            if body.slot >= total:
+                return JSONResponse(
+                    {
+                        "error": f"Slot {body.slot} bloqueado/pago (total liberado: {total}).",
+                        "code": "slot_locked",
+                        "slot": body.slot,
+                        "total": total,
+                    },
+                    status_code=400,
+                )
+            for item in ovos:
+                if isinstance(item, dict) and not isinstance(item.get("slot"), bool) and item.get("slot") == body.slot:
+                    return JSONResponse(
+                        {
+                            "error": f"Slot {body.slot} da chocadeira já está ocupado.",
+                            "code": "slot_occupied",
+                            "slot": body.slot,
+                        },
+                        status_code=409,
+                    )
+            item_id = HATCHERY_EGG_ITEMS[body.ovo]
+            items = conn.estado.get("items")
+            raw_qty = items.get(str(item_id), items.get(item_id, 0)) if isinstance(items, dict) else 0
+            try:
+                qty = int(raw_qty or 0) if not isinstance(raw_qty, bool) else 0
+            except (TypeError, ValueError):
+                qty = 0
+            if qty < 1:
+                return JSONResponse(
+                    {
+                        "error": f"Ovo {body.ovo} indisponível no inventário (item {item_id}).",
+                        "code": "egg_unavailable",
+                        "ovo": body.ovo,
+                        "itemId": item_id,
+                    },
+                    status_code=400,
+                )
+
+            res = await conn.place_egg(body.slot, body.ovo, timeout=HATCHERY_CONFIRM_TIMEOUT_S)
+            return {
+                "ok": True,
+                "confirmed": bool(res.get("confirmed")),
+                "account": f"acc{conn.acc.index}",
+                "slot": body.slot,
+                "ovo": body.ovo,
+                "chocadeira": res.get("chocadeira"),
             }
 
         return await idempotency.execute(request, store, acc_id, _run, required=False)

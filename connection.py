@@ -44,6 +44,27 @@ from item_labels import item_name
 from session_stats import ITEM_LABELS, TRACKED, SessionItems, SessionStore, ShinyTracker
 from shop import AutoRestock, ShopManager, ball_ids_resolver, potion_ids_resolver
 
+HATCHERY_EGG_ITEMS: dict[str, int] = {
+    "p2": 70091,
+    "p3": 70092,
+    "p4": 70093,
+    "shiny": 70094,
+}
+HATCHERY_VALID_EGGS: frozenset[str] = frozenset(HATCHERY_EGG_ITEMS)
+HATCHERY_CONFIRM_TIMEOUT_S = 6.0
+
+
+def _hatchery_slot_entry(chocadeira: object, slot: int) -> dict | None:
+    if not isinstance(chocadeira, dict):
+        return None
+    ovos = chocadeira.get("ovos")
+    if not isinstance(ovos, list):
+        return None
+    for item in ovos:
+        if isinstance(item, dict) and not isinstance(item.get("slot"), bool) and item.get("slot") == slot:
+            return dict(item)
+    return None
+
 log = logging.getLogger("conn")
 
 
@@ -334,6 +355,10 @@ class AccountConnection:
         self.pass_claim_seq = 0
         self.evo_result: dict | None = None        # última evolução confirmada (batalha.ev k=evolucao)
         self.evo_seq = 0
+        self.hatchery_result: dict | None = None   # último ovoColocado (batalha.ev k=ovoColocado)
+        self.hatchery_seq = 0
+        self.hatchery_error: str | None = None     # última recusa `erro` chave=chocadeira.*
+        self.hatchery_error_seq = 0
         self.tipos_boost: list = []                # welcome.tiposBoost
         self.pedras_evolucao: dict = {}            # welcome.pedrasEvolucao
         self.shiny_stone: dict | None = None       # welcome.shinyStone
@@ -636,6 +661,10 @@ class AccountConnection:
             raise AccountBlocked(kind, detail)
         if chave in NETWORK_FULL_KEYS:
             raise NetworkFull(chave)
+        if isinstance(chave, str) and chave.startswith("chocadeira."):
+            self.hatchery_error = chave
+            self.hatchery_error_seq += 1
+            log.info("[%s] chocadeira recusada pelo servidor: %s", self.acc.name, chave)
 
     async def _wait_welcome(self, ws) -> dict:
         """Aguarda 'welcome' por até 15s; ignora frames de outro tipo antes dele."""
@@ -850,9 +879,84 @@ class AccountConnection:
                          self.acc.name, ev.get("id"), ev.get("de"), ev.get("nome"))
             elif k == "evento":
                 self.estado["evento"] = ev.get("evento") if isinstance(ev.get("evento"), dict) else None
+            elif k == "ovoColocado":
+                self.hatchery_result = dict(ev)
+                self.hatchery_seq += 1
+                log.info("[%s] chocadeira ovoColocado: slot=%s ovo=%s fim=%s",
+                         self.acc.name, ev.get("slot"), ev.get("ovo"), ev.get("fim"))
+            elif k == "ovoChocou":
+                pk = ev.get("pokemon") if isinstance(ev.get("pokemon"), dict) else {}
+                log.info("[%s] chocadeira ovoChocou: slot=%s ovo=%s pokemon=%s shiny=%s",
+                         self.acc.name, ev.get("slot"), ev.get("ovo"),
+                         pk.get("nome") or pk.get("speciesId"), pk.get("shiny"))
             elif k in lives_capture.TYPES:
                 lives_capture.record(self.acc.name, ev)
                 self._on_lives_frame(ev)
+
+    async def place_egg(self, slot: int, ovo: str, timeout: float = HATCHERY_CONFIRM_TIMEOUT_S) -> dict:
+        """Incuba um Mystery Egg no slot indicado (`chocadeira.colocar`, custo 0).
+
+        Aguarda `batalha.ev` (`k == "ovoColocado"`) ou patch `eu.chocadeira` refletindo
+        o `slot` ocupado pelo `ovo`. Em timeout (ou recusa `chocadeira.*`), retorna
+        `confirmed: False` sem falso positivo.
+        """
+        if not isinstance(ovo, str) or ovo not in HATCHERY_VALID_EGGS:
+            raise ValueError(f"ovo inválido: {ovo!r}")
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+            raise ValueError(f"slot inválido: {slot!r}")
+        if not self.can_send:
+            raise RuntimeError("conta offline")
+
+        seq = self.hatchery_seq
+        err_seq = self.hatchery_error_seq
+        before_entry = _hatchery_slot_entry(self.estado.get("chocadeira"), slot)
+
+        await self.hunt._ws.send(json.dumps({
+            "t": "chocadeira.colocar",
+            "slot": slot,
+            "ovo": ovo,
+        }))
+        log.info("[%s] chocadeira.colocar enviado: slot=%s ovo=%s", self.acc.name, slot, ovo)
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            ev = self.hatchery_result if self.hatchery_seq != seq else None
+            ev_match = (
+                isinstance(ev, dict)
+                and not isinstance(ev.get("slot"), bool)
+                and ev.get("slot") == slot
+                and ev.get("ovo") == ovo
+            )
+            cur_entry = _hatchery_slot_entry(self.estado.get("chocadeira"), slot)
+            state_match = (
+                cur_entry is not None
+                and cur_entry.get("ovo") == ovo
+                and (before_entry is None or cur_entry != before_entry)
+            )
+            if ev_match or state_match:
+                return {
+                    "ok": True,
+                    "confirmed": True,
+                    "slot": slot,
+                    "ovo": ovo,
+                    "event": ev if ev_match else None,
+                    "chocadeira": self.estado.get("chocadeira"),
+                }
+            if self.hatchery_error_seq != err_seq:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.05, remaining))
+
+        return {
+            "ok": True,
+            "confirmed": False,
+            "slot": slot,
+            "ovo": ovo,
+            "event": None,
+            "chocadeira": self.estado.get("chocadeira"),
+        }
 
     async def evolve_pokemon(self, pokemon_id: int, target_species_id: int) -> None:
         if not self.can_send:
