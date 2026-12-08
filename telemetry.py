@@ -278,8 +278,32 @@ def _boss_public(c: "AccountConnection") -> dict:
     }
 
 
+def _bicicleta_public(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    lista_raw = raw.get("lista")
+    lista = [
+        {
+            "id": item.get("id"),
+            "rar": item.get("rar"),
+            "anunciada": bool(item.get("anunciada")),
+        }
+        for item in (lista_raw if isinstance(lista_raw, list) else [])
+        if isinstance(item, dict)
+    ]
+    intervalo = raw.get("intervaloTrocaMs")
+    return {
+        "equipada": raw.get("equipada"),
+        "equipadaRar": raw.get("equipadaRar"),
+        "trocaLiberaEm": raw.get("trocaLiberaEm"),
+        "intervaloTrocaMs": intervalo if intervalo is not None else 300000,
+        "lista": lista,
+    }
+
+
 def _extras_public(est: dict) -> dict:
     return {
+        "bicicleta": _bicicleta_public(est.get("bicicleta")),
         "ginasios": est.get("ginasios"),
         "ginasiosPodio": est.get("ginasiosPodio"),
         "chocadeira": est.get("chocadeira"),

@@ -53,6 +53,56 @@ HATCHERY_EGG_ITEMS: dict[str, int] = {
 HATCHERY_VALID_EGGS: frozenset[str] = frozenset(HATCHERY_EGG_ITEMS)
 HATCHERY_CONFIRM_TIMEOUT_S = 6.0
 
+TIPOS_GINASIO: tuple[str, ...] = (
+    "NORMAL", "FIRE", "WATER", "GRASS", "ELECTRIC", "ICE",
+    "FIGHTING", "POISON", "GROUND", "FLYING", "PSYCHIC", "BUG",
+    "ROCK", "GHOST", "DRAGON", "DARK", "STEEL", "FAIRY",
+)
+TIPOS_GINASIO_SET: frozenset[str] = frozenset(TIPOS_GINASIO)
+BICYCLE_CONFIRM_TIMEOUT_S = 6.0
+GYM_CONFIRM_TIMEOUT_S = 6.0
+GYM_TEAM_MAX = 5
+GYM_CASA_MIN = 0
+GYM_CASA_MAX = 29
+
+
+def _error_refusal(msg: dict, chave: str) -> dict:
+    return {
+        "chave": chave,
+        "params": msg.get("params"),
+        "msg": msg.get("msg"),
+    }
+
+
+def _validate_gym_tipo(tipo: object) -> str:
+    if not isinstance(tipo, str) or tipo not in TIPOS_GINASIO_SET:
+        raise ValueError(f"tipo de ginásio inválido: {tipo!r}")
+    return tipo
+
+
+def _validate_gym_team(pokemon_ids: object, casas: object = None) -> tuple[list[int], dict[str, int] | None]:
+    if not isinstance(pokemon_ids, list) or len(pokemon_ids) > GYM_TEAM_MAX:
+        raise ValueError(f"pokemon_ids inválido (máx {GYM_TEAM_MAX}): {pokemon_ids!r}")
+    seen: set[int] = set()
+    clean_ids: list[int] = []
+    for pid in pokemon_ids:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1 or pid in seen:
+            raise ValueError(f"pokemon_ids inválido ou duplicado: {pokemon_ids!r}")
+        seen.add(pid)
+        clean_ids.append(pid)
+    clean_casas: dict[str, int] | None = None
+    if casas is not None:
+        if not isinstance(casas, dict):
+            raise ValueError(f"casas precisa ser objeto: {casas!r}")
+        clean_casas = {}
+        for k, v in casas.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError(f"chave inválida em casas: {k!r}")
+            if isinstance(v, bool) or not isinstance(v, int) or not (GYM_CASA_MIN <= v <= GYM_CASA_MAX):
+                raise ValueError(f"casa inválida ({GYM_CASA_MIN}..{GYM_CASA_MAX}): {k!r}={v!r}")
+            clean_casas[k] = v
+    return clean_ids, clean_casas
+
 
 def _hatchery_slot_entry(chocadeira: object, slot: int) -> dict | None:
     if not isinstance(chocadeira, dict):
@@ -359,6 +409,17 @@ class AccountConnection:
         self.hatchery_seq = 0
         self.hatchery_error: str | None = None     # última recusa `erro` chave=chocadeira.*
         self.hatchery_error_seq = 0
+        self.bicycle_error: dict | None = None     # última recusa `erro` chave=bicicleta.*
+        self.bicycle_error_seq = 0
+        self.gym_error: dict | None = None         # última recusa `erro` chave=gin.*
+        self.gym_error_seq = 0
+        self._bicycle_waiters: list[tuple[int | None, asyncio.Future]] = []
+        self._gym_waiters: dict[str, list[tuple[str | None, asyncio.Future]]] = {
+            "info": [],
+            "painel": [],
+            "salvo": [],
+            "desafio": [],
+        }
         self.tipos_boost: list = []                # welcome.tiposBoost
         self.pedras_evolucao: dict = {}            # welcome.pedrasEvolucao
         self.shiny_stone: dict | None = None       # welcome.shinyStone
@@ -665,6 +726,23 @@ class AccountConnection:
             self.hatchery_error = chave
             self.hatchery_error_seq += 1
             log.info("[%s] chocadeira recusada pelo servidor: %s", self.acc.name, chave)
+        elif isinstance(chave, str) and chave.startswith("bicicleta."):
+            refusal = _error_refusal(msg, chave)
+            self.bicycle_error = refusal
+            self.bicycle_error_seq += 1
+            log.info("[%s] bicicleta recusada pelo servidor: %s", self.acc.name, chave)
+            for _, fut in list(self._bicycle_waiters):
+                if not fut.done():
+                    fut.set_result({"confirmed": False, "refused": True, "error": dict(refusal)})
+        elif isinstance(chave, str) and chave.startswith("gin."):
+            refusal = _error_refusal(msg, chave)
+            self.gym_error = refusal
+            self.gym_error_seq += 1
+            log.info("[%s] ginásio recusado pelo servidor: %s", self.acc.name, chave)
+            for bucket in self._gym_waiters.values():
+                for _, fut in list(bucket):
+                    if not fut.done():
+                        fut.set_result({"confirmed": False, "refused": True, "error": dict(refusal)})
 
     async def _wait_welcome(self, ws) -> dict:
         """Aguarda 'welcome' por até 15s; ignora frames de outro tipo antes dele."""
@@ -795,6 +873,8 @@ class AccountConnection:
                     continue
                 if msg.get("t") == "passe":
                     self._on_pass(msg)
+                if msg.get("t") == "ginasio":
+                    self._on_ginasio(msg)
                 if msg.get("t") == "batalha":
                     self._on_battle_events(msg)
                 if self.on_chat and str(msg.get("t", "")).startswith("chat"):
@@ -889,9 +969,58 @@ class AccountConnection:
                 log.info("[%s] chocadeira ovoChocou: slot=%s ovo=%s pokemon=%s shiny=%s",
                          self.acc.name, ev.get("slot"), ev.get("ovo"),
                          pk.get("nome") or pk.get("speciesId"), pk.get("shiny"))
+            elif k == "bicicletaEquipada":
+                ev_id = ev.get("bicicletaId")
+                ev_rar = ev.get("raridade")
+                bike = self.estado.get("bicicleta")
+                bike = dict(bike) if isinstance(bike, dict) else {}
+                bike["equipada"] = ev_id
+                bike["equipadaRar"] = ev_rar
+                self.estado["bicicleta"] = bike
+                log.info("[%s] bicicletaEquipada: bicicletaId=%s raridade=%s",
+                         self.acc.name, ev_id, ev_rar)
+                for expected_id, fut in list(self._bicycle_waiters):
+                    if not fut.done() and not isinstance(ev_id, bool) and ev_id == expected_id:
+                        fut.set_result({"confirmed": True, "refused": False, "event": dict(ev), "error": None})
             elif k in lives_capture.TYPES:
                 lives_capture.record(self.acc.name, ev)
                 self._on_lives_frame(ev)
+
+    def _on_ginasio(self, msg: dict) -> None:
+        """Trata frames `t == "ginasio"`.
+
+        Não há subtipo exclusivo: `info`, `painel`, `salvo`, `desafio` e
+        `recusado` podem coexistir no mesmo frame e são processados
+        independentemente (nunca `if/elif`)."""
+        if "info" in msg and isinstance(msg.get("info"), dict):
+            info = dict(msg["info"])
+            for _, fut in list(self._gym_waiters["info"]):
+                if not fut.done():
+                    fut.set_result({"confirmed": True, "refused": False, "data": info, "error": None})
+        if "painel" in msg and isinstance(msg.get("painel"), dict):
+            painel = dict(msg["painel"])
+            p_tipo = painel.get("tipo")
+            for expected_tipo, fut in list(self._gym_waiters["painel"]):
+                if not fut.done() and expected_tipo == p_tipo:
+                    fut.set_result({"confirmed": True, "refused": False, "data": painel, "error": None})
+        if "salvo" in msg and isinstance(msg.get("salvo"), dict):
+            salvo = dict(msg["salvo"])
+            s_tipo = salvo.get("tipo")
+            for expected_tipo, fut in list(self._gym_waiters["salvo"]):
+                if not fut.done() and expected_tipo == s_tipo:
+                    fut.set_result({"confirmed": True, "refused": False, "data": salvo, "error": None})
+        if "desafio" in msg and isinstance(msg.get("desafio"), dict):
+            desafio = dict(msg["desafio"])
+            d_tipo = desafio.get("tipo")
+            for expected_tipo, fut in list(self._gym_waiters["desafio"]):
+                if not fut.done() and expected_tipo == d_tipo:
+                    fut.set_result({"confirmed": True, "refused": False, "data": desafio, "error": None})
+        if msg.get("recusado"):
+            log.info("[%s] ginasio recusado pelo servidor", self.acc.name)
+            for key in ("salvo", "desafio"):
+                for _, fut in list(self._gym_waiters[key]):
+                    if not fut.done():
+                        fut.set_result({"confirmed": False, "refused": True, "recusado": True, "error": None})
 
     async def place_egg(self, slot: int, ovo: str, timeout: float = HATCHERY_CONFIRM_TIMEOUT_S) -> dict:
         """Incuba um Mystery Egg no slot indicado (`chocadeira.colocar`, custo 0).
@@ -956,6 +1085,173 @@ class AccountConnection:
             "ovo": ovo,
             "event": None,
             "chocadeira": self.estado.get("chocadeira"),
+        }
+
+    async def equip_bicycle(self, bicicleta_id: int | None,
+                            timeout: float = BICYCLE_CONFIRM_TIMEOUT_S) -> dict:
+        """Equipa (ou desequipa com `None`) uma bicicleta (`bicicleta.equipar`, custo 0).
+
+        Confirma em `batalha.ev` (`k == "bicicletaEquipada"` com `bicicletaId` igual)
+        ou patch novo em `estado.bicicleta.equipada`. Em recusa `bicicleta.*` retorna
+        `refused: True` com erro estruturado; em timeout retorna `confirmed: False`."""
+        if bicicleta_id is not None:
+            if isinstance(bicicleta_id, bool) or not isinstance(bicicleta_id, int) or bicicleta_id < 1:
+                raise ValueError(f"bicicleta_id inválido: {bicicleta_id!r}")
+        if not self.can_send:
+            raise RuntimeError("conta offline")
+
+        before_raw = self.estado.get("bicicleta")
+        before_bike = dict(before_raw) if isinstance(before_raw, dict) else None
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        waiter = (bicicleta_id, fut)
+        self._bicycle_waiters.append(waiter)
+        try:
+            await self.hunt._ws.send(json.dumps({
+                "t": "bicicleta.equipar",
+                "bicicletaId": bicicleta_id,
+            }))
+            log.info("[%s] bicicleta.equipar enviado: bicicletaId=%s", self.acc.name, bicicleta_id)
+
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                if fut.done():
+                    res = fut.result()
+                    return {
+                        "ok": True,
+                        "confirmed": bool(res.get("confirmed")),
+                        "refused": bool(res.get("refused")),
+                        "bicicletaId": bicicleta_id,
+                        "event": res.get("event"),
+                        "error": res.get("error"),
+                        "bicicleta": self.estado.get("bicicleta"),
+                    }
+                cur_bike = self.estado.get("bicicleta")
+                if (isinstance(cur_bike, dict)
+                        and cur_bike != before_bike
+                        and not isinstance(cur_bike.get("equipada"), bool)
+                        and cur_bike.get("equipada") == bicicleta_id):
+                    return {
+                        "ok": True,
+                        "confirmed": True,
+                        "refused": False,
+                        "bicicletaId": bicicleta_id,
+                        "event": None,
+                        "error": None,
+                        "bicicleta": cur_bike,
+                    }
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=min(0.05, remaining))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            try:
+                self._bicycle_waiters.remove(waiter)
+            except ValueError:
+                pass
+
+        return {
+            "ok": True,
+            "confirmed": False,
+            "refused": False,
+            "bicicletaId": bicicleta_id,
+            "event": None,
+            "error": None,
+            "bicicleta": self.estado.get("bicicleta"),
+        }
+
+    async def _wait_gym(self, bucket: str, expected_tipo: str | None, frame: dict,
+                        timeout: float) -> dict:
+        if not self.can_send:
+            raise RuntimeError("conta offline")
+        err_seq = self.gym_error_seq
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        waiter = (expected_tipo, fut)
+        self._gym_waiters[bucket].append(waiter)
+        try:
+            await self.hunt._ws.send(json.dumps(frame))
+            log.info("[%s] %s enviado%s", self.acc.name, frame.get("t"),
+                     f" tipo={expected_tipo}" if expected_tipo else "")
+            try:
+                res = await asyncio.wait_for(fut, timeout=max(0.0, float(timeout)))
+            except asyncio.TimeoutError:
+                return {"confirmed": False, "refused": False, "data": None, "error": None, "recusado": False}
+            if res.get("refused") and not res.get("error") and self.gym_error_seq != err_seq and self.gym_error:
+                res = dict(res)
+                res["error"] = dict(self.gym_error)
+            return res
+        finally:
+            try:
+                self._gym_waiters[bucket].remove(waiter)
+            except ValueError:
+                pass
+
+    async def gym_info(self, timeout: float = GYM_CONFIRM_TIMEOUT_S) -> dict:
+        """Consulta resumo dos 18 ginásios (`ginasio.info`, leitura)."""
+        res = await self._wait_gym("info", None, {"t": "ginasio.info"}, timeout)
+        return {
+            "ok": True,
+            "confirmed": bool(res.get("confirmed")),
+            "refused": bool(res.get("refused")),
+            "info": res.get("data"),
+            "error": res.get("error"),
+        }
+
+    async def gym_panel(self, tipo: str, timeout: float = GYM_CONFIRM_TIMEOUT_S) -> dict:
+        """Consulta painel/ranking de um ginásio (`ginasio.painel`, leitura)."""
+        clean_tipo = _validate_gym_tipo(tipo)
+        res = await self._wait_gym(
+            "painel", clean_tipo, {"t": "ginasio.painel", "tipo": clean_tipo}, timeout,
+        )
+        return {
+            "ok": True,
+            "confirmed": bool(res.get("confirmed")),
+            "refused": bool(res.get("refused")),
+            "tipo": clean_tipo,
+            "painel": res.get("data"),
+            "error": res.get("error"),
+        }
+
+    async def gym_save(self, tipo: str, pokemon_ids: list[int],
+                       casas: dict[str, int] | None = None,
+                       timeout: float = GYM_CONFIRM_TIMEOUT_S) -> dict:
+        """Registra/atualiza (ou retira com `[]`) o time de um ginásio (`ginasio.salvar`, custo 0)."""
+        clean_tipo = _validate_gym_tipo(tipo)
+        clean_ids, clean_casas = _validate_gym_team(pokemon_ids, casas)
+        frame: dict = {"t": "ginasio.salvar", "tipo": clean_tipo, "pokemonIds": clean_ids}
+        if clean_casas is not None:
+            frame["casas"] = clean_casas
+        res = await self._wait_gym("salvo", clean_tipo, frame, timeout)
+        return {
+            "ok": True,
+            "confirmed": bool(res.get("confirmed")),
+            "refused": bool(res.get("refused")),
+            "recusado": bool(res.get("recusado")),
+            "tipo": clean_tipo,
+            "salvo": res.get("data"),
+            "error": res.get("error"),
+        }
+
+    async def gym_challenge(self, tipo: str, timeout: float = GYM_CONFIRM_TIMEOUT_S) -> dict:
+        """Desafia o líder de um ginásio (`ginasio.desafiar`, custo 0).
+
+        Derrota (`venci: False`) com frame `m.desafio` é resposta confirmada (`confirmed: True`)."""
+        clean_tipo = _validate_gym_tipo(tipo)
+        res = await self._wait_gym(
+            "desafio", clean_tipo, {"t": "ginasio.desafiar", "tipo": clean_tipo}, timeout,
+        )
+        return {
+            "ok": True,
+            "confirmed": bool(res.get("confirmed")),
+            "refused": bool(res.get("refused")),
+            "recusado": bool(res.get("recusado")),
+            "tipo": clean_tipo,
+            "desafio": res.get("data"),
+            "error": res.get("error"),
         }
 
     async def evolve_pokemon(self, pokemon_id: int, target_species_id: int) -> None:

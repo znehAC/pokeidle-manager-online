@@ -79,6 +79,7 @@ def test_account_snapshot_exposes_pvp_boss_and_extras(act_env):  # noqa: F811
         },
     }
     assert snap["extras"] == {
+        "bicicleta": None,
         "ginasios": [{"id": 1, "concluido": True}],
         "ginasiosPodio": {"rank": 12},
         "chocadeira": {"total": 1, "ovos": [{"id": 9}]},
@@ -110,6 +111,7 @@ def test_account_snapshot_pvp_derives_partidas_and_defaults_safely(act_env):  # 
     assert snap["boss"]["revives"] == 0
     assert snap["boss"]["buyRevive"] is False
     assert snap["extras"] == {
+        "bicicleta": None,
         "ginasios": None,
         "ginasiosPodio": None,
         "chocadeira": None,

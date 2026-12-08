@@ -9,7 +9,7 @@ import asyncio
 import json
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -17,7 +17,15 @@ from pydantic import BaseModel, Field, StrictInt
 
 import idempotency
 from auth import Auth
-from connection import HATCHERY_CONFIRM_TIMEOUT_S, HATCHERY_EGG_ITEMS, AccountConnection
+from connection import (
+    BICYCLE_CONFIRM_TIMEOUT_S,
+    GYM_CONFIRM_TIMEOUT_S,
+    HATCHERY_CONFIRM_TIMEOUT_S,
+    HATCHERY_EGG_ITEMS,
+    TIPOS_GINASIO_SET,
+    AccountConnection,
+    _validate_gym_team,
+)
 from evolution import evolution_info
 from game_data import BALL_NAMES
 from shop import BUYABLE_BALL_IDS, KNOWN_POTION_IDS
@@ -51,6 +59,20 @@ class EvolveIn(BaseModel):
 class HatcheryPlaceIn(BaseModel):
     slot: StrictInt = Field(ge=0, le=5)
     ovo: Literal["p2", "p3", "p4", "shiny"]
+
+
+class BicycleEquipIn(BaseModel):
+    bicicleta_id: StrictInt | None = Field(ge=1)
+
+
+class GymSaveIn(BaseModel):
+    tipo: str
+    pokemon_ids: list[Any]
+    casas: dict[str, Any] | None = None
+
+
+class GymChallengeIn(BaseModel):
+    tipo: str
 
 
 class EquipIn(BaseModel):
@@ -487,6 +509,320 @@ def register_action_routes(app: FastAPI, manager: "AccountManager", store: Store
                 "slot": body.slot,
                 "ovo": body.ovo,
                 "chocadeira": res.get("chocadeira"),
+            }
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
+
+    @app.post("/api/accounts/{acc_id}/bicycle/equip")
+    async def equip_bicycle(acc_id: int, body: BicycleEquipIn, request: Request,
+                            tok: str | None = Query(None, alias="token")):
+        """Equipa ou desequipa (`bicicleta_id: null`) uma bicicleta (`bicicleta.equipar`, custo 0)."""
+        if (r := guard(request, tok)):
+            return r
+
+        async def _run():
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse(
+                    {"error": "conta não encontrada ou desligada", "code": "account_not_found"},
+                    status_code=404,
+                )
+            if not conn.can_send:
+                return JSONResponse(
+                    {"error": "A conta está offline.", "code": "account_offline"},
+                    status_code=409,
+                )
+            bike = conn.estado.get("bicicleta")
+            if not isinstance(bike, dict):
+                return JSONResponse(
+                    {"error": "Estado da bicicleta indisponível para esta conta.", "code": "bicycle_unavailable"},
+                    status_code=409,
+                )
+            current_eq = bike.get("equipada")
+            if not isinstance(current_eq, bool) and body.bicicleta_id == current_eq:
+                return {
+                    "ok": True,
+                    "confirmed": True,
+                    "noop": True,
+                    "account": f"acc{conn.acc.index}",
+                    "bicicletaId": body.bicicleta_id,
+                    "bicicleta": bike,
+                }
+            if body.bicicleta_id is not None:
+                lista = bike.get("lista")
+                if not isinstance(lista, list):
+                    return JSONResponse(
+                        {"error": "Lista de bicicletas indisponível para esta conta.", "code": "bicycle_unavailable"},
+                        status_code=409,
+                    )
+                entry = next(
+                    (
+                        item for item in lista
+                        if isinstance(item, dict)
+                        and not isinstance(item.get("id"), bool)
+                        and item.get("id") == body.bicicleta_id
+                    ),
+                    None,
+                )
+                if entry is None:
+                    return JSONResponse(
+                        {
+                            "error": f"Bicicleta {body.bicicleta_id} não encontrada nesta conta.",
+                            "code": "bicycle_not_found",
+                            "bicicletaId": body.bicicleta_id,
+                        },
+                        status_code=404,
+                    )
+                if entry.get("anunciada"):
+                    return JSONResponse(
+                        {
+                            "error": f"Bicicleta {body.bicicleta_id} está anunciada no mercado.",
+                            "code": "bicycle_listed",
+                            "bicicletaId": body.bicicleta_id,
+                        },
+                        status_code=409,
+                    )
+            troca_libera_em = bike.get("trocaLiberaEm")
+            now_ms = conn.server_now_ms()
+            if (isinstance(troca_libera_em, (int, float))
+                    and not isinstance(troca_libera_em, bool)
+                    and troca_libera_em > now_ms):
+                return JSONResponse(
+                    {
+                        "error": "Troca de bicicleta em cooldown.",
+                        "code": "bicycle_cooldown",
+                        "trocaLiberaEm": int(troca_libera_em),
+                        "nowMs": int(now_ms),
+                        "waitMs": int(troca_libera_em - now_ms),
+                    },
+                    status_code=409,
+                )
+
+            res = await conn.equip_bicycle(body.bicicleta_id, timeout=BICYCLE_CONFIRM_TIMEOUT_S)
+            if res.get("refused"):
+                err = res.get("error") if isinstance(res.get("error"), dict) else {}
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "confirmed": False,
+                        "refused": True,
+                        "code": "bicycle_refused",
+                        "error": err.get("msg") or err.get("chave") or "Troca de bicicleta recusada pelo servidor.",
+                        "chave": err.get("chave"),
+                        "params": err.get("params"),
+                        "account": f"acc{conn.acc.index}",
+                        "bicicletaId": body.bicicleta_id,
+                        "bicicleta": res.get("bicicleta"),
+                    },
+                    status_code=409,
+                )
+            return {
+                "ok": True,
+                "confirmed": bool(res.get("confirmed")),
+                "noop": False,
+                "account": f"acc{conn.acc.index}",
+                "bicicletaId": body.bicicleta_id,
+                "event": res.get("event"),
+                "bicicleta": res.get("bicicleta"),
+            }
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
+
+    @app.get("/api/accounts/{acc_id}/gyms/info")
+    async def get_gyms_info(acc_id: int, request: Request, tok: str | None = Query(None, alias="token")):
+        """Resumo dos 18 ginásios (`ginasio.info`, leitura)."""
+        if (r := auth.read_guard(request, tok)):
+            return r
+        conn = conn_of(acc_id)
+        if conn is None:
+            return JSONResponse(
+                {"error": "conta não encontrada ou desligada", "code": "account_not_found"},
+                status_code=404,
+            )
+        if not conn.can_send:
+            return JSONResponse(
+                {"error": "A conta está offline.", "code": "account_offline"},
+                status_code=409,
+            )
+        res = await conn.gym_info(timeout=GYM_CONFIRM_TIMEOUT_S)
+        if res.get("refused"):
+            err = res.get("error") if isinstance(res.get("error"), dict) else {}
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "confirmed": False,
+                    "refused": True,
+                    "code": "gym_refused",
+                    "error": err.get("msg") or err.get("chave") or "Consulta de ginásios recusada.",
+                    "chave": err.get("chave"),
+                    "params": err.get("params"),
+                    "account": f"acc{conn.acc.index}",
+                },
+                status_code=409,
+            )
+        return {
+            "ok": True,
+            "confirmed": bool(res.get("confirmed")),
+            "account": f"acc{conn.acc.index}",
+            "info": res.get("info"),
+        }
+
+    @app.get("/api/accounts/{acc_id}/gyms/{tipo}/panel")
+    async def get_gym_panel(acc_id: int, tipo: str, request: Request,
+                            tok: str | None = Query(None, alias="token")):
+        """Painel/ranking de um ginásio específico (`ginasio.painel`, leitura)."""
+        if (r := auth.read_guard(request, tok)):
+            return r
+        if tipo not in TIPOS_GINASIO_SET:
+            return JSONResponse(
+                {"error": f"Tipo de ginásio inválido: {tipo!r}.", "code": "invalid_gym_type", "tipo": tipo},
+                status_code=400,
+            )
+        conn = conn_of(acc_id)
+        if conn is None:
+            return JSONResponse(
+                {"error": "conta não encontrada ou desligada", "code": "account_not_found"},
+                status_code=404,
+            )
+        if not conn.can_send:
+            return JSONResponse(
+                {"error": "A conta está offline.", "code": "account_offline"},
+                status_code=409,
+            )
+        res = await conn.gym_panel(tipo, timeout=GYM_CONFIRM_TIMEOUT_S)
+        if res.get("refused"):
+            err = res.get("error") if isinstance(res.get("error"), dict) else {}
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "confirmed": False,
+                    "refused": True,
+                    "code": "gym_refused",
+                    "error": err.get("msg") or err.get("chave") or "Painel de ginásio recusado.",
+                    "chave": err.get("chave"),
+                    "params": err.get("params"),
+                    "account": f"acc{conn.acc.index}",
+                    "tipo": tipo,
+                },
+                status_code=409,
+            )
+        return {
+            "ok": True,
+            "confirmed": bool(res.get("confirmed")),
+            "account": f"acc{conn.acc.index}",
+            "tipo": tipo,
+            "painel": res.get("painel"),
+        }
+
+    @app.post("/api/accounts/{acc_id}/gyms/save")
+    async def save_gym_team(acc_id: int, body: GymSaveIn, request: Request,
+                            tok: str | None = Query(None, alias="token")):
+        """Salva (ou retira com `[]`) o time de defesa de um ginásio (`ginasio.salvar`, custo 0)."""
+        if (r := guard(request, tok)):
+            return r
+
+        async def _run():
+            if body.tipo not in TIPOS_GINASIO_SET:
+                return JSONResponse(
+                    {"error": f"Tipo de ginásio inválido: {body.tipo!r}.", "code": "invalid_gym_type", "tipo": body.tipo},
+                    status_code=400,
+                )
+            try:
+                clean_ids, clean_casas = _validate_gym_team(body.pokemon_ids, body.casas)
+            except ValueError as exc:
+                return JSONResponse(
+                    {"error": str(exc), "code": "invalid_gym_team"},
+                    status_code=400,
+                )
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse(
+                    {"error": "conta não encontrada ou desligada", "code": "account_not_found"},
+                    status_code=404,
+                )
+            if not conn.can_send:
+                return JSONResponse(
+                    {"error": "A conta está offline.", "code": "account_offline"},
+                    status_code=409,
+                )
+            res = await conn.gym_save(body.tipo, clean_ids, clean_casas, timeout=GYM_CONFIRM_TIMEOUT_S)
+            if res.get("refused"):
+                err = res.get("error") if isinstance(res.get("error"), dict) else {}
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "confirmed": False,
+                        "refused": True,
+                        "recusado": bool(res.get("recusado")),
+                        "code": "gym_refused",
+                        "error": err.get("msg") or err.get("chave") or "Registro de ginásio recusado pelo servidor.",
+                        "chave": err.get("chave"),
+                        "params": err.get("params"),
+                        "account": f"acc{conn.acc.index}",
+                        "tipo": body.tipo,
+                    },
+                    status_code=409,
+                )
+            return {
+                "ok": True,
+                "confirmed": bool(res.get("confirmed")),
+                "account": f"acc{conn.acc.index}",
+                "tipo": body.tipo,
+                "pokemonIds": clean_ids,
+                "casas": clean_casas,
+                "salvo": res.get("salvo"),
+            }
+
+        return await idempotency.execute(request, store, acc_id, _run, required=False)
+
+    @app.post("/api/accounts/{acc_id}/gyms/challenge")
+    async def challenge_gym(acc_id: int, body: GymChallengeIn, request: Request,
+                            tok: str | None = Query(None, alias="token")):
+        """Desafia o líder de um ginásio (`ginasio.desafiar`, custo 0)."""
+        if (r := guard(request, tok)):
+            return r
+
+        async def _run():
+            if body.tipo not in TIPOS_GINASIO_SET:
+                return JSONResponse(
+                    {"error": f"Tipo de ginásio inválido: {body.tipo!r}.", "code": "invalid_gym_type", "tipo": body.tipo},
+                    status_code=400,
+                )
+            conn = conn_of(acc_id)
+            if conn is None:
+                return JSONResponse(
+                    {"error": "conta não encontrada ou desligada", "code": "account_not_found"},
+                    status_code=404,
+                )
+            if not conn.can_send:
+                return JSONResponse(
+                    {"error": "A conta está offline.", "code": "account_offline"},
+                    status_code=409,
+                )
+            res = await conn.gym_challenge(body.tipo, timeout=GYM_CONFIRM_TIMEOUT_S)
+            if res.get("refused"):
+                err = res.get("error") if isinstance(res.get("error"), dict) else {}
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "confirmed": False,
+                        "refused": True,
+                        "recusado": bool(res.get("recusado")),
+                        "code": "gym_refused",
+                        "error": err.get("msg") or err.get("chave") or "Desafio de ginásio recusado pelo servidor.",
+                        "chave": err.get("chave"),
+                        "params": err.get("params"),
+                        "account": f"acc{conn.acc.index}",
+                        "tipo": body.tipo,
+                    },
+                    status_code=409,
+                )
+            return {
+                "ok": True,
+                "confirmed": bool(res.get("confirmed")),
+                "account": f"acc{conn.acc.index}",
+                "tipo": body.tipo,
+                "desafio": res.get("desafio"),
             }
 
         return await idempotency.execute(request, store, acc_id, _run, required=False)
